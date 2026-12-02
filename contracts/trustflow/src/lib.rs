@@ -31,6 +31,17 @@ const BPS_DENOMINATOR: i128 = 10_000;
 /// base units means something different.
 const DEFAULT_MIN_JUROR_STAKE: i128 = 100;
 
+/// Default minimum fraction of a dispute's *selected panel* (not the whole
+/// juror registry) that must have revealed a vote before `resolve_dispute`
+/// will tally it as a genuine majority ruling, in basis points (5_000 =
+/// 50%, a simple majority). Expressed as a fraction of the panel — rather
+/// than a fixed vote count — so it stays meaningful regardless of how many
+/// jurors were actually drawn for a given dispute (panels can be smaller
+/// than `JUROR_PANEL_SIZE` if the eligible pool was). Admin-configurable
+/// via `set_quorum_bps`. See `resolve_dispute` for what happens if the
+/// reveal deadline passes without quorum.
+const DEFAULT_QUORUM_BPS: u32 = 5_000;
+
 // ---------------------------------------------------------------------------
 // State archival / TTL bump strategy
 // ---------------------------------------------------------------------------
@@ -463,6 +474,11 @@ pub struct DisputeResolved {
     /// Amount transferred to `recipient` (the escrow's still-locked
     /// balance at resolution time; may be 0 if fully released beforehand).
     pub amount_paid: i128,
+    /// `false` if the reveal deadline passed without enough of the
+    /// selected panel voting (see `QuorumBps`) — the ruling then defaults
+    /// to favouring the depositor without tallying or slashing anyone,
+    /// rather than leaving the dispute stuck unresolved forever.
+    pub quorum_met: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -502,6 +518,10 @@ pub enum DataKey {
     /// hold to be eligible for weighted random selection, admin-configurable
     /// via `set_min_juror_stake`.
     MinJurorStake,
+    /// Minimum fraction (bps) of a dispute's selected panel that must have
+    /// revealed a vote for `resolve_dispute` to tally it as a genuine
+    /// majority ruling, admin-configurable via `set_quorum_bps`.
+    QuorumBps,
     /// Counter for generating unique escrow IDs
     EscrowCounter,
     /// Global default protocol fee in basis points, admin-configurable via
@@ -718,6 +738,11 @@ pub struct DisputeRecord {
     /// Ledger sequence number after which `reveal_vote` is rejected, and
     /// before which `resolve_dispute` is rejected.
     pub reveal_deadline: u32,
+    /// Quorum requirement snapshotted from the global `QuorumBps` at
+    /// `raise_dispute` time — like `EscrowFeeConfig`, immutable thereafter
+    /// so an admin changing the global default can never retroactively
+    /// move the goalposts on a dispute already underway.
+    pub quorum_bps: u32,
 }
 
 /// Fee configuration snapshotted onto an escrow at creation time. Later
@@ -765,6 +790,9 @@ impl TrustFlow {
         env.storage()
             .instance()
             .set(&DataKey::MinJurorStake, &DEFAULT_MIN_JUROR_STAKE);
+        env.storage()
+            .instance()
+            .set(&DataKey::QuorumBps, &DEFAULT_QUORUM_BPS);
         extend_instance_ttl(&env);
     }
 
@@ -846,6 +874,38 @@ impl TrustFlow {
         env.storage()
             .instance()
             .set(&DataKey::MinJurorStake, &min_stake);
+        Ok(())
+    }
+
+    /// Return the current quorum requirement, in basis points of a
+    /// dispute's selected panel size (5_000 = 50%, a simple majority).
+    pub fn get_quorum_bps(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&DataKey::QuorumBps)
+            .unwrap_or(DEFAULT_QUORUM_BPS)
+    }
+
+    /// Admin-only: update the quorum requirement. Only affects disputes
+    /// whose reveal deadline passes *after* this call; a dispute already
+    /// past quorum evaluation is unaffected.
+    pub fn set_quorum_bps(
+        env: Env,
+        caller: Address,
+        quorum_bps: u32,
+    ) -> Result<(), TrustFlowError> {
+        caller.require_auth();
+        extend_instance_ttl(&env);
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        if caller != admin {
+            return Err(TrustFlowError::Unauthorized);
+        }
+        if quorum_bps > BPS_DENOMINATOR as u32 {
+            return Err(TrustFlowError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::QuorumBps, &quorum_bps);
         Ok(())
     }
 
@@ -1448,6 +1508,11 @@ impl TrustFlow {
         let now = env.ledger().sequence();
         let commit_deadline = now.saturating_add(COMMIT_WINDOW_LEDGERS);
         let reveal_deadline = commit_deadline.saturating_add(REVEAL_WINDOW_LEDGERS);
+        let quorum_bps: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::QuorumBps)
+            .unwrap_or(DEFAULT_QUORUM_BPS);
 
         let dispute_key = DataKey::Dispute(escrow_id);
         env.storage().persistent().set(
@@ -1460,6 +1525,7 @@ impl TrustFlow {
                 ruling_for_depositor: false,
                 commit_deadline,
                 reveal_deadline,
+                quorum_bps,
             },
         );
         extend_persistent_ttl(&env, &dispute_key);
@@ -1707,6 +1773,23 @@ impl TrustFlow {
             return Err(TrustFlowError::NoVotesCast);
         }
 
+        // Quorum: compared against this dispute's *selected panel* size,
+        // not the whole juror registry, so it stays meaningful regardless
+        // of how many jurors were actually drawn (see DEFAULT_QUORUM_BPS).
+        // Uses the rate snapshotted onto the dispute at `raise_dispute`
+        // time, not whatever the global default is right now — like
+        // `EscrowFeeConfig`, an admin changing it can never retroactively
+        // move the goalposts on a dispute already underway. Cross-
+        // multiplied to avoid floating point / truncation.
+        let panel: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeJurors(escrow_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        let quorum_bps = dispute.quorum_bps;
+        let quorum_met = (voters.len() as u64) * (BPS_DENOMINATOR as u64)
+            >= (panel.len() as u64) * (quorum_bps as u64);
+
         // Tally
         let mut for_depositor: u32 = 0;
         let mut for_beneficiary: u32 = 0;
@@ -1730,99 +1813,110 @@ impl TrustFlow {
             }
         }
 
-        // Tie breaks in favour of the depositor
-        let ruling = for_depositor >= for_beneficiary;
+        // Below quorum, the tally above is too thin to trust as a genuine
+        // majority (that's the whole point of requiring one) — default to
+        // favouring the depositor, the same convention an exact tie
+        // already uses, rather than leaving the dispute stuck unresolved
+        // forever. Nobody is slashed: there's no trustworthy majority to
+        // have voted against.
+        let ruling = if quorum_met {
+            for_depositor >= for_beneficiary // tie breaks in favour of the depositor
+        } else {
+            true
+        };
 
-        // Slash minority voters
+        // Slash minority voters — only when quorum was actually met.
         let slash_bps: u32 = env
             .storage()
             .instance()
             .get(&DataKey::SlashBps)
             .unwrap_or(DEFAULT_SLASH_BPS);
 
-        for voter in voters.iter() {
-            let vote: bool = env
-                .storage()
-                .persistent()
-                .get(&DataKey::JurorVote(VoteKey {
-                    escrow_id,
-                    juror: voter.clone(),
-                }))
-                .unwrap_or(false);
-
-            if vote != ruling {
-                let stake_key = DataKey::JurorStake(voter.clone());
-                let stake: i128 = env.storage().persistent().get(&stake_key).unwrap_or(0);
-
-                // Escalating rate: a juror who has been slashed before pays
-                // a higher percentage this time — consistently voting
-                // against the majority costs progressively more than a
-                // one-off mistake. `prior_offenses` is read before
-                // incrementing below, so a juror's first-ever slash is
-                // still charged exactly the base `slash_bps`.
-                let slash_count_key = DataKey::JurorSlashCount(voter.clone());
-                let prior_offenses: u32 = env
+        if quorum_met {
+            for voter in voters.iter() {
+                let vote: bool = env
                     .storage()
                     .persistent()
-                    .get(&slash_count_key)
-                    .unwrap_or(0);
-                let effective_slash_bps = escalated_slash_bps(slash_bps, prior_offenses);
-
-                // slash_amount = stake * effective_slash_bps / 10_000, capped at stake.
-                //
-                // Three-tier safe arithmetic:
-                //   1. Try i128 checked_mul (fast path, covers typical values).
-                //   2. Widen to u128 for stakes up to ~3.4e35 with bps up to
-                //      ~10_000 (covers virtually all realistic values).
-                //   3. If even u128 overflows, divide first then multiply —
-                //      this truncates early but guarantees no overflow for any
-                //      stake/bps combination that fits in i128.
-                let slash: i128 = {
-                    let stake_u128 = stake as u128;
-                    let bps_u128 = effective_slash_bps as u128;
-                    let slash_u128 = stake
-                        .checked_mul(effective_slash_bps as i128)
-                        .and_then(|v| v.checked_div(10_000))
-                        .map(|v| v as u128)
-                        .or_else(|| {
-                            // i128 overflow — try u128
-                            stake_u128
-                                .checked_mul(bps_u128)
-                                .and_then(|v| v.checked_div(10_000))
-                                .or_else(|| {
-                                    // u128 overflow too — divide first
-                                    stake_u128
-                                        .checked_div(10_000)
-                                        .map(|q| q.saturating_mul(bps_u128))
-                                })
-                        })
-                        .unwrap_or(stake_u128)
-                        .min(stake_u128);
-                    slash_u128 as i128
-                };
-
-                let remaining_stake = stake
-                    .checked_sub(slash)
-                    .ok_or(TrustFlowError::ArithmeticOverflow)?;
-                env.storage().persistent().set(&stake_key, &remaining_stake);
-                extend_persistent_ttl(&env, &stake_key);
-
-                let new_count = prior_offenses
-                    .checked_add(1)
-                    .ok_or(TrustFlowError::ArithmeticOverflow)?;
-                env.storage().persistent().set(&slash_count_key, &new_count);
-                extend_persistent_ttl(&env, &slash_count_key);
-
-                env.events().publish(
-                    (symbol_short!("slash"), symbol_short!("slashed")),
-                    JurorSlashed {
+                    .get(&DataKey::JurorVote(VoteKey {
                         escrow_id,
-                        juror: voter,
-                        slash_amount: slash,
-                        remaining_stake,
-                        slash_count: new_count,
-                    },
-                );
+                        juror: voter.clone(),
+                    }))
+                    .unwrap_or(false);
+
+                if vote != ruling {
+                    let stake_key = DataKey::JurorStake(voter.clone());
+                    let stake: i128 = env.storage().persistent().get(&stake_key).unwrap_or(0);
+
+                    // Escalating rate: a juror who has been slashed before pays
+                    // a higher percentage this time — consistently voting
+                    // against the majority costs progressively more than a
+                    // one-off mistake. `prior_offenses` is read before
+                    // incrementing below, so a juror's first-ever slash is
+                    // still charged exactly the base `slash_bps`.
+                    let slash_count_key = DataKey::JurorSlashCount(voter.clone());
+                    let prior_offenses: u32 = env
+                        .storage()
+                        .persistent()
+                        .get(&slash_count_key)
+                        .unwrap_or(0);
+                    let effective_slash_bps = escalated_slash_bps(slash_bps, prior_offenses);
+
+                    // slash_amount = stake * effective_slash_bps / 10_000, capped at stake.
+                    //
+                    // Three-tier safe arithmetic:
+                    //   1. Try i128 checked_mul (fast path, covers typical values).
+                    //   2. Widen to u128 for stakes up to ~3.4e35 with bps up to
+                    //      ~10_000 (covers virtually all realistic values).
+                    //   3. If even u128 overflows, divide first then multiply —
+                    //      this truncates early but guarantees no overflow for any
+                    //      stake/bps combination that fits in i128.
+                    let slash: i128 = {
+                        let stake_u128 = stake as u128;
+                        let bps_u128 = effective_slash_bps as u128;
+                        let slash_u128 = stake
+                            .checked_mul(effective_slash_bps as i128)
+                            .and_then(|v| v.checked_div(10_000))
+                            .map(|v| v as u128)
+                            .or_else(|| {
+                                // i128 overflow — try u128
+                                stake_u128
+                                    .checked_mul(bps_u128)
+                                    .and_then(|v| v.checked_div(10_000))
+                                    .or_else(|| {
+                                        // u128 overflow too — divide first
+                                        stake_u128
+                                            .checked_div(10_000)
+                                            .map(|q| q.saturating_mul(bps_u128))
+                                    })
+                            })
+                            .unwrap_or(stake_u128)
+                            .min(stake_u128);
+                        slash_u128 as i128
+                    };
+
+                    let remaining_stake = stake
+                        .checked_sub(slash)
+                        .ok_or(TrustFlowError::ArithmeticOverflow)?;
+                    env.storage().persistent().set(&stake_key, &remaining_stake);
+                    extend_persistent_ttl(&env, &stake_key);
+
+                    let new_count = prior_offenses
+                        .checked_add(1)
+                        .ok_or(TrustFlowError::ArithmeticOverflow)?;
+                    env.storage().persistent().set(&slash_count_key, &new_count);
+                    extend_persistent_ttl(&env, &slash_count_key);
+
+                    env.events().publish(
+                        (symbol_short!("slash"), symbol_short!("slashed")),
+                        JurorSlashed {
+                            escrow_id,
+                            juror: voter,
+                            slash_amount: slash,
+                            remaining_stake,
+                            slash_count: new_count,
+                        },
+                    );
+                }
             }
         }
 
@@ -1882,6 +1976,7 @@ impl TrustFlow {
                 votes_for_beneficiary: for_beneficiary,
                 recipient,
                 amount_paid,
+                quorum_met,
             },
         );
 
@@ -5635,5 +5730,237 @@ mod tests {
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
         assert!(client.get_dispute_jurors(&escrow_id).contains(&juror));
+    }
+
+    // -----------------------------------------------------------------------
+    // Dispute quorum requirement
+    // -----------------------------------------------------------------------
+
+    /// Stakes `n` jurors with enough stake to clear the default minimum,
+    /// so a dispute's panel ends up with exactly `min(n, JUROR_PANEL_SIZE)`
+    /// members. Returns them in staking order.
+    fn stake_n_jurors(
+        env: &Env,
+        client: &TrustFlowClient,
+        sac: &token::StellarAssetClient,
+        n: u32,
+    ) -> std::vec::Vec<Address> {
+        let mut jurors = std::vec::Vec::new();
+        for _ in 0..n {
+            let j = Address::random(env);
+            mint(sac, &j, 1_000);
+            client.stake(&j, &1_000);
+            jurors.push(j);
+        }
+        jurors
+    }
+
+    fn decode_dispute_resolved(env: &Env, client: &TrustFlowClient) -> DisputeResolved {
+        let (event_contract, _, event_data) = env.events().all().last().unwrap();
+        assert_eq!(event_contract, client.address);
+        DisputeResolved::try_from_val(env, &event_data).unwrap()
+    }
+
+    #[test]
+    fn test_raise_dispute_snapshots_quorum_bps() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        let dispute = read_dispute(&env, &client.address, escrow_id);
+        assert_eq!(dispute.quorum_bps, DEFAULT_QUORUM_BPS);
+        assert_eq!(client.get_quorum_bps(), DEFAULT_QUORUM_BPS);
+    }
+
+    #[test]
+    fn test_set_quorum_bps_admin_only() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _token_addr, _sac) = setup(&env, DEFAULT_SLASH_BPS);
+
+        let not_admin = Address::random(&env);
+        let result = client.try_set_quorum_bps(&not_admin, &7_000);
+        assert_eq!(result, Err(Ok(TrustFlowError::Unauthorized)));
+        assert_eq!(client.get_quorum_bps(), DEFAULT_QUORUM_BPS);
+    }
+
+    #[test]
+    fn test_set_quorum_bps_rejects_over_100_percent() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _token_addr, _sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let admin: Address = env.as_contract(&client.address, || {
+            env.storage().instance().get(&DataKey::Admin).unwrap()
+        });
+
+        let result = client.try_set_quorum_bps(&admin, &10_001);
+        assert_eq!(result, Err(Ok(TrustFlowError::InvalidAmount)));
+    }
+
+    #[test]
+    fn test_set_quorum_bps_does_not_affect_already_raised_disputes() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let admin: Address = env.as_contract(&client.address, || {
+            env.storage().instance().get(&DataKey::Admin).unwrap()
+        });
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        // 3 jurors -> panel of 3. Default 50% quorum needs 2 votes.
+        let jurors = stake_n_jurors(&env, &client, &sac, 3);
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        // Admin raises the *global* quorum to 100% after the dispute was
+        // already raised -- must not retroactively apply to it.
+        client.set_quorum_bps(&admin, &10_000);
+
+        let salt = test_salt(&env);
+        let commitment = hash_vote(&env, true, &salt);
+        client.commit_vote(&escrow_id, &jurors[0], &commitment);
+        client.commit_vote(&escrow_id, &jurors[1], &commitment);
+        advance_ledger(&env, COMMIT_WINDOW_LEDGERS);
+        client.reveal_vote(&escrow_id, &jurors[0], &true, &salt);
+        client.reveal_vote(&escrow_id, &jurors[1], &true, &salt);
+        advance_ledger(&env, REVEAL_WINDOW_LEDGERS);
+
+        // 2 of 3 votes clears the *snapshotted* 50% quorum even though the
+        // live global default is now 100%.
+        client.resolve_dispute(&escrow_id);
+        let resolved = decode_dispute_resolved(&env, &client);
+        assert!(resolved.quorum_met);
+    }
+
+    #[test]
+    fn test_resolve_dispute_sub_quorum_falls_back_to_depositor_ruling_without_slashing() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        // 7 jurors -> full panel of 7; default 50% quorum needs 4 votes.
+        let jurors = stake_n_jurors(&env, &client, &sac, 7);
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        // Only 1 of 7 panel members ever votes -- and votes *against* the
+        // depositor, to prove the fallback ruling isn't just echoing
+        // whatever that lone vote happened to be.
+        let salt = test_salt(&env);
+        let commitment = hash_vote(&env, false, &salt);
+        client.commit_vote(&escrow_id, &jurors[0], &commitment);
+        advance_ledger(&env, COMMIT_WINDOW_LEDGERS);
+        client.reveal_vote(&escrow_id, &jurors[0], &false, &salt);
+        advance_ledger(&env, REVEAL_WINDOW_LEDGERS);
+
+        let ruling = client.resolve_dispute(&escrow_id);
+        assert!(
+            ruling,
+            "sub-quorum must default to favouring the depositor, not the lone dissenting vote"
+        );
+
+        let resolved = decode_dispute_resolved(&env, &client);
+        assert!(!resolved.quorum_met);
+        assert_eq!(resolved.votes_for_beneficiary, 1);
+
+        // Nobody is slashed when quorum wasn't met -- including the one
+        // juror whose vote disagreed with the fallback ruling.
+        for j in &jurors {
+            assert_eq!(client.get_slash_count(j), 0);
+        }
+    }
+
+    #[test]
+    fn test_resolve_dispute_quorum_met_still_tallies_and_slashes_normally() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        // 3 jurors -> panel of 3; all 3 vote, well above 50% quorum. Two
+        // vote for the depositor, one (minority) against.
+        let jurors = stake_n_jurors(&env, &client, &sac, 3);
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        let salt = test_salt(&env);
+        let for_dep = hash_vote(&env, true, &salt);
+        let for_ben = hash_vote(&env, false, &salt);
+        client.commit_vote(&escrow_id, &jurors[0], &for_dep);
+        client.commit_vote(&escrow_id, &jurors[1], &for_dep);
+        client.commit_vote(&escrow_id, &jurors[2], &for_ben);
+        advance_ledger(&env, COMMIT_WINDOW_LEDGERS);
+        client.reveal_vote(&escrow_id, &jurors[0], &true, &salt);
+        client.reveal_vote(&escrow_id, &jurors[1], &true, &salt);
+        client.reveal_vote(&escrow_id, &jurors[2], &false, &salt);
+        advance_ledger(&env, REVEAL_WINDOW_LEDGERS);
+
+        let ruling = client.resolve_dispute(&escrow_id);
+        assert!(ruling);
+
+        let resolved = decode_dispute_resolved(&env, &client);
+        assert!(resolved.quorum_met);
+        assert_eq!(resolved.votes_for_depositor, 2);
+        assert_eq!(resolved.votes_for_beneficiary, 1);
+
+        // Real tally met quorum -- the minority voter IS slashed.
+        assert_eq!(client.get_slash_count(&jurors[2]), 1);
+        assert_eq!(balance(&env, &token_addr, &depositor), 500);
+    }
+
+    #[test]
+    fn test_single_juror_early_resolution_exploit_closed() {
+        // Regression test for the exact scenario described in the issue:
+        // a single (possibly colluding) juror reveals a vote and the
+        // caller resolves immediately once the deadline passes, trusting
+        // that one vote as a majority. The deadline itself already can't
+        // be skipped (RevealPhaseNotEnded gates this unconditionally) --
+        // this test proves the *quorum* half of the fix: even once the
+        // deadline legitimately passes, that lone vote no longer
+        // "trivially wins" as a trusted ruling.
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 1_000);
+
+        let jurors = stake_n_jurors(&env, &client, &sac, 7);
+        let colluding_juror = &jurors[0];
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &1_000);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        // The colluding juror votes for the beneficiary (say, the side
+        // they're colluding with) and nobody else participates at all.
+        let salt = test_salt(&env);
+        let commitment = hash_vote(&env, false, &salt);
+        client.commit_vote(&escrow_id, colluding_juror, &commitment);
+        advance_ledger(&env, COMMIT_WINDOW_LEDGERS);
+        client.reveal_vote(&escrow_id, colluding_juror, &false, &salt);
+        advance_ledger(&env, REVEAL_WINDOW_LEDGERS);
+
+        // Resolution succeeds (the dispute isn't stuck forever) but does
+        // NOT hand the colluding juror's preferred side a win -- it falls
+        // back to favouring the depositor instead of trusting 1 vote.
+        let ruling = client.resolve_dispute(&escrow_id);
+        assert!(
+            ruling,
+            "a single juror's vote must not trivially decide the dispute"
+        );
+        assert_eq!(client.get_slash_count(colluding_juror), 0);
     }
 }

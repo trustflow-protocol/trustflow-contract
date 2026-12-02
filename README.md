@@ -195,6 +195,18 @@ Previously, any positive stake was enough for a juror to be a candidate in `sele
 
 ---
 
+### Dispute Quorum Requirement (bug fix)
+
+`resolve_dispute` already had a firm reveal-window deadline (added alongside commit-reveal voting) — it could not be called early, and a colluding juror could not force resolution before the window closed. But its only participation check was `voters.is_empty()`: **any** nonzero number of revealed votes was tallied as a trusted majority. A single juror (or one colluding party) who was the only one to bother voting could have their lone vote trivially settle the dispute once the deadline passed, with nobody else having had a real chance to weigh in. This defeated the point of drawing a jury at all.
+
+- **`QuorumBps`** (default `5_000` = 50%, a simple majority): the minimum fraction of a dispute's *selected panel* (not the whole juror registry — see "Weighted Random Juror Selection" above) that must have revealed a vote for `resolve_dispute` to tally it as a genuine ruling. Admin-configurable via `set_quorum_bps` / readable via `get_quorum_bps`.
+- **Snapshotted per-dispute, like `EscrowFeeConfig`**: `DisputeRecord` now carries its own `quorum_bps`, captured from the global default at `raise_dispute` time. An admin changing the global default afterward can never retroactively move the goalposts on a dispute already underway — `resolve_dispute` always uses the rate snapshotted when the dispute was raised.
+- **Quorum-*and*-deadline, not quorum-*or*-deadline**: resolving still unconditionally requires the reveal deadline to have passed first (unchanged) — quorum is an *additional* requirement once it does, never a way to resolve *early*. Letting quorum trigger early resolution mid-reveal-window would have reintroduced exactly the sequential-reveal signal the commit-reveal scheme exists to prevent.
+- **Sub-quorum fallback, not a permanent stuck state**: if the deadline passes without quorum, `resolve_dispute` still succeeds rather than reverting forever — the ruling defaults to favouring the depositor (the same convention an exact tie already uses) and **nobody is slashed** (there's no trustworthy majority to have voted against). The new `DisputeResolved.quorum_met` event field lets indexers distinguish a genuine majority ruling from this fallback.
+- **No new dependencies.**
+
+---
+
 ## 🛡️ Security
 
 - Overflow checks enabled in all release builds.
