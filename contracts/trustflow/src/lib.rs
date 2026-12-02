@@ -357,6 +357,25 @@ pub struct EscrowInitialized {
     pub amount: i128,
 }
 
+/// Emitted by [`TrustFlow::accept_escrow`] when the beneficiary accepts and
+/// the escrow moves from `PendingAcceptance` to `Active`.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct EscrowAccepted {
+    pub escrow_id: u64,
+    pub beneficiary: Address,
+}
+
+/// Emitted by [`TrustFlow::cancel_escrow`] when the depositor cancels an
+/// escrow the beneficiary has not yet accepted.
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct EscrowCancelled {
+    pub escrow_id: u64,
+    pub depositor: Address,
+    pub amount_refunded: i128,
+}
+
 /// Emitted by [`TrustFlow::bump_escrow_ttl`]. `live_until_ledger` is the
 /// watermark the bump was requested up to — the host only actually rewrites
 /// the TTL if the entry was within [`PERSISTENT_LIFETIME_THRESHOLD`] ledgers
@@ -695,9 +714,17 @@ fn select_jury(
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EscrowStatus {
+    /// Funds are locked but the beneficiary has not yet called
+    /// `accept_escrow`. The depositor may still `cancel_escrow` from this
+    /// state; no other escrow entrypoint (milestone release, disputes)
+    /// accepts an escrow in this state.
+    PendingAcceptance,
     Active,
     Disputed,
     Settled,
+    /// Terminal state reached via `cancel_escrow` — the depositor was
+    /// refunded in full and the escrow can never transition again.
+    Cancelled,
 }
 
 #[contracttype]
@@ -1222,7 +1249,7 @@ impl TrustFlow {
                 depositor,
                 beneficiary,
                 amount,
-                status: EscrowStatus::Active,
+                status: EscrowStatus::PendingAcceptance,
                 milestones: Vec::new(&env),
             },
         );
@@ -1296,7 +1323,7 @@ impl TrustFlow {
                 depositor: depositor.clone(),
                 beneficiary: beneficiary.clone(),
                 amount: total_amount,
-                status: EscrowStatus::Active,
+                status: EscrowStatus::PendingAcceptance,
                 milestones,
             },
         );
@@ -1314,6 +1341,92 @@ impl TrustFlow {
         );
 
         Ok(id)
+    }
+
+    /// Beneficiary accepts a `PendingAcceptance` escrow, moving it to
+    /// `Active` so milestone releases and disputes can proceed. Once
+    /// accepted, the depositor can no longer `cancel_escrow` it.
+    pub fn accept_escrow(env: Env, escrow_id: u64, caller: Address) -> Result<(), TrustFlowError> {
+        caller.require_auth();
+        extend_instance_ttl(&env);
+        require_not_paused(&env)?;
+
+        let escrow_key = DataKey::Escrow(escrow_id);
+        let mut escrow: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&escrow_key)
+            .ok_or(TrustFlowError::EscrowNotFound)?;
+
+        if caller != escrow.beneficiary {
+            return Err(TrustFlowError::Unauthorized);
+        }
+        if escrow.status != EscrowStatus::PendingAcceptance {
+            return Err(TrustFlowError::InvalidState);
+        }
+
+        escrow.status = EscrowStatus::Active;
+        env.storage().persistent().set(&escrow_key, &escrow);
+        extend_persistent_ttl(&env, &escrow_key);
+
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("accept")),
+            EscrowAccepted {
+                escrow_id,
+                beneficiary: escrow.beneficiary,
+            },
+        );
+
+        Ok(())
+    }
+
+    /// Depositor cancels a `PendingAcceptance` escrow and is refunded in
+    /// full. Once the beneficiary has called `accept_escrow` the escrow is
+    /// `Active` and can no longer be cancelled — only disputed or settled
+    /// through the normal milestone/dispute flow.
+    pub fn cancel_escrow(env: Env, escrow_id: u64, caller: Address) -> Result<(), TrustFlowError> {
+        caller.require_auth();
+        extend_instance_ttl(&env);
+        require_not_paused(&env)?;
+
+        let escrow_key = DataKey::Escrow(escrow_id);
+        let mut escrow: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&escrow_key)
+            .ok_or(TrustFlowError::EscrowNotFound)?;
+
+        if caller != escrow.depositor {
+            return Err(TrustFlowError::Unauthorized);
+        }
+        if escrow.status != EscrowStatus::PendingAcceptance {
+            return Err(TrustFlowError::InvalidState);
+        }
+
+        // -- Accounting first, then the refund transfer. --
+        escrow.status = EscrowStatus::Cancelled;
+        env.storage().persistent().set(&escrow_key, &escrow);
+        extend_persistent_ttl(&env, &escrow_key);
+
+        let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        try_token_transfer(
+            &env,
+            &token,
+            &env.current_contract_address(),
+            &escrow.depositor,
+            escrow.amount,
+        )?;
+
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("cancel")),
+            EscrowCancelled {
+                escrow_id,
+                depositor: escrow.depositor,
+                amount_refunded: escrow.amount,
+            },
+        );
+
+        Ok(())
     }
 
     /// Release a `gross_amount` tranche of a milestone to its beneficiary,
@@ -2171,6 +2284,7 @@ mod tests {
 
         mint(&sac, &depositor, 1_000);
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &1_000);
+        client.accept_escrow(&escrow_id, &beneficiary);
 
         client.raise_dispute(
             &escrow_id,
@@ -2268,6 +2382,7 @@ mod tests {
 
         mint(&sac, &depositor, 500);
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let commitment = hash_vote(&env, true, &test_salt(&env));
@@ -2290,6 +2405,7 @@ mod tests {
         client.stake(&juror, &200);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
         let commitment = hash_vote(&env, true, &test_salt(&env));
         client.commit_vote(&escrow_id, &juror, &commitment);
@@ -2313,6 +2429,7 @@ mod tests {
         client.stake(&juror, &200);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
         advance_ledger(&env, COMMIT_WINDOW_LEDGERS);
 
@@ -2336,6 +2453,7 @@ mod tests {
         client.stake(&juror, &200);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let salt = test_salt(&env);
@@ -2362,6 +2480,7 @@ mod tests {
         client.stake(&juror, &200);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let salt = test_salt(&env);
@@ -2389,6 +2508,7 @@ mod tests {
         client.stake(&juror, &200);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let salt = test_salt(&env);
@@ -2416,6 +2536,7 @@ mod tests {
         client.stake(&juror, &200);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
         advance_ledger(&env, COMMIT_WINDOW_LEDGERS);
 
@@ -2443,6 +2564,8 @@ mod tests {
 
         let escrow1 = client.create_escrow(&depositor1, &beneficiary1, &500);
         let escrow2 = client.create_escrow(&depositor2, &beneficiary2, &500);
+        client.accept_escrow(&escrow1, &beneficiary1);
+        client.accept_escrow(&escrow2, &beneficiary2);
 
         client.raise_dispute(&escrow1, &depositor1, &String::from_slice(&env, "d1"));
         client.raise_dispute(&escrow2, &depositor2, &String::from_slice(&env, "d2"));
@@ -2476,6 +2599,7 @@ mod tests {
         client.stake(&juror, &200);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let salt = test_salt(&env);
@@ -2737,6 +2861,7 @@ mod tests {
         mint(&sac, &depositor, 1_000);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &1_000);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(
             &escrow_id,
             &depositor,
@@ -2782,6 +2907,7 @@ mod tests {
 
         mint(&sac, &depositor, 500);
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
         advance_ledger(&env, COMMIT_WINDOW_LEDGERS + REVEAL_WINDOW_LEDGERS);
 
@@ -2804,6 +2930,7 @@ mod tests {
 
         client.stake(&juror, &500);
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let salt = test_salt(&env);
@@ -2833,6 +2960,7 @@ mod tests {
         client.stake(&juror, &200);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let salt = test_salt(&env);
@@ -2868,6 +2996,7 @@ mod tests {
         client.stake(&silent_juror, &200);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let salt = test_salt(&env);
@@ -2998,6 +3127,7 @@ mod tests {
         mint(&sac, &depositor, 500);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
 
         // The SDK's default persistent entry TTL is only 4096 ledgers
         // (~a few hours). Advance well beyond that but still comfortably
@@ -3024,6 +3154,7 @@ mod tests {
         mint(&sac, &depositor, 500);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
 
         // Escrow sits untouched for a long time (e.g. a long milestone
         // deadline). Advance to just inside the bump threshold window so a
@@ -3062,6 +3193,7 @@ mod tests {
         client.stake(&juror, &500);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(
             &escrow_id,
             &depositor,
@@ -3156,6 +3288,7 @@ mod tests {
         mint(&sac, &depositor, 500);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
 
         // Advance so the escrow has *exactly* PERSISTENT_LIFETIME_THRESHOLD
         // ledgers of TTL remaining (created at seq 0 with an expiration of
@@ -3272,6 +3405,7 @@ mod tests {
             }],
         );
         let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+        client.accept_escrow(&escrow_id, &beneficiary);
         (depositor, beneficiary, escrow_id)
     }
 
@@ -3426,6 +3560,7 @@ mod tests {
             ],
         );
         let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+        client.accept_escrow(&escrow_id, &beneficiary);
 
         client.release_milestone_tranche(&escrow_id, &0u32, &400, &depositor);
         assert_eq!(
@@ -3562,6 +3697,7 @@ mod tests {
             }],
         );
         let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+        client.accept_escrow(&escrow_id, &beneficiary);
 
         // Attempt to release before time-lock expires should fail
         let result = client.try_release_milestone_tranche(&escrow_id, &0u32, &1_000, &depositor);
@@ -3592,6 +3728,7 @@ mod tests {
             }],
         );
         let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+        client.accept_escrow(&escrow_id, &beneficiary);
 
         // Attempt to release before time-lock expires should fail
         let result = client.try_release_milestone_tranche(&escrow_id, &0u32, &1_000, &depositor);
@@ -3631,6 +3768,7 @@ mod tests {
             }],
         );
         let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+        client.accept_escrow(&escrow_id, &beneficiary);
 
         // Partial release before time-lock should fail
         let result = client.try_release_milestone_tranche(&escrow_id, &0u32, &500, &depositor);
@@ -3678,6 +3816,7 @@ mod tests {
             ],
         );
         let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+        client.accept_escrow(&escrow_id, &beneficiary);
 
         // M1 should be immediately releasable
         client.release_milestone_tranche(&escrow_id, &0u32, &400, &depositor);
@@ -3716,6 +3855,7 @@ mod tests {
             }],
         );
         let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+        client.accept_escrow(&escrow_id, &beneficiary);
 
         // Should be immediately releasable
         client.release_milestone_tranche(&escrow_id, &0u32, &1_000, &depositor);
@@ -4222,6 +4362,7 @@ mod tests {
         // Unpause to create an active escrow for remaining entrypoint checks
         client.unpause(&admin);
         let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.stake(&juror, &10_000);
 
         // Re-pause
@@ -4322,6 +4463,7 @@ mod tests {
             }
         ];
         let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+        client.accept_escrow(&escrow_id, &beneficiary);
 
         // Incident occurs: Pauser pauses contract
         let pauser = Address::random(&env);
@@ -4366,6 +4508,7 @@ mod tests {
         }
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let jurors = client.get_dispute_jurors(&escrow_id);
@@ -4399,6 +4542,7 @@ mod tests {
         }
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let panel = client.get_dispute_jurors(&escrow_id);
@@ -4436,6 +4580,7 @@ mod tests {
         client.stake(&beneficiary, &1_000);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let jurors = client.get_dispute_jurors(&escrow_id);
@@ -4457,6 +4602,7 @@ mod tests {
         mint(&sac, &depositor, 500);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         assert!(client.get_dispute_jurors(&escrow_id).is_empty());
@@ -4486,6 +4632,7 @@ mod tests {
         client.stake(&juror, &100);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let (event_contract, event_topics, event_data) = env.events().all().last().unwrap();
@@ -4522,6 +4669,7 @@ mod tests {
         }
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let panel = client.get_dispute_jurors(&escrow_id);
@@ -4539,6 +4687,14 @@ mod tests {
     fn test_jury_selection_weights_toward_higher_stake() {
         let env = Env::default();
         env.mock_all_auths();
+        // This test alone makes ~130 contract calls (30 trials x 3, plus
+        // setup) against a single Env's budget -- comfortably within a real
+        // per-transaction budget individually, but Env::default()'s budget
+        // meters cumulatively across every call for the Env's lifetime, and
+        // adding accept_escrow's call per trial pushed total consumption
+        // over that ceiling. Uncapped here since the loop is about sampling
+        // distribution, not resource accounting.
+        env.budget().reset_unlimited();
 
         let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
 
@@ -4571,6 +4727,7 @@ mod tests {
             let beneficiary = Address::random(&env);
             mint(&sac, &depositor, 500);
             let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+            client.accept_escrow(&escrow_id, &beneficiary);
             client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
             let panel = client.get_dispute_jurors(&escrow_id);
@@ -4618,6 +4775,7 @@ mod tests {
         client.unstake(&juror, &100); // back down to zero — removed from the registry
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
         assert!(
             client.get_dispute_jurors(&escrow_id).is_empty(),
@@ -4630,6 +4788,7 @@ mod tests {
         let beneficiary2 = Address::random(&env);
         mint(&sac, &depositor2, 500);
         let escrow_id2 = client.create_escrow(&depositor2, &beneficiary2, &500);
+        client.accept_escrow(&escrow_id2, &beneficiary2);
         client.raise_dispute(&escrow_id2, &depositor2, &String::from_slice(&env, "test"));
         assert!(client.get_dispute_jurors(&escrow_id2).contains(&juror));
     }
@@ -4657,6 +4816,7 @@ mod tests {
         }
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &1_000);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let salt = test_salt(&env);
@@ -4705,6 +4865,7 @@ mod tests {
         client.stake(&juror, &500);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &1_000);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let salt = test_salt(&env);
@@ -4778,6 +4939,7 @@ mod tests {
         mint(&sac, &depositor, 1_000);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &1_000);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(
             &escrow_id,
             &depositor,
@@ -5012,6 +5174,7 @@ mod tests {
 
         let milestones = single_milestone(&env, 500);
         let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+        client.accept_escrow(&escrow_id, &beneficiary);
         assert_eq!(escrow_id, 1);
 
         // Funds actually moved out of the depositor and into the contract —
@@ -5621,6 +5784,7 @@ mod tests {
         client.stake(&above_minimum, &200);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let jurors = client.get_dispute_jurors(&escrow_id);
@@ -5644,6 +5808,7 @@ mod tests {
         client.stake(&juror, &100); // exactly the default minimum
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         assert!(client.get_dispute_jurors(&escrow_id).contains(&juror));
@@ -5692,6 +5857,7 @@ mod tests {
         client.stake(&juror, &50); // below the default 100 minimum
 
         let escrow_1 = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_1, &beneficiary);
         client.raise_dispute(&escrow_1, &depositor, &String::from_slice(&env, "test"));
         assert!(
             !client.get_dispute_jurors(&escrow_1).contains(&juror),
@@ -5701,6 +5867,7 @@ mod tests {
         // Admin lowers the minimum below this juror's stake.
         client.set_min_juror_stake(&admin, &10);
         let escrow_2 = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_2, &beneficiary);
         client.raise_dispute(&escrow_2, &depositor, &String::from_slice(&env, "test"));
         assert!(
             client.get_dispute_jurors(&escrow_2).contains(&juror),
@@ -5728,6 +5895,7 @@ mod tests {
         client.stake(&juror, &1);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
         assert!(client.get_dispute_jurors(&escrow_id).contains(&juror));
     }
@@ -5771,6 +5939,7 @@ mod tests {
         mint(&sac, &depositor, 500);
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let dispute = read_dispute(&env, &client.address, escrow_id);
@@ -5818,6 +5987,7 @@ mod tests {
         // 3 jurors -> panel of 3. Default 50% quorum needs 2 votes.
         let jurors = stake_n_jurors(&env, &client, &sac, 3);
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         // Admin raises the *global* quorum to 100% after the dispute was
@@ -5852,6 +6022,7 @@ mod tests {
         // 7 jurors -> full panel of 7; default 50% quorum needs 4 votes.
         let jurors = stake_n_jurors(&env, &client, &sac, 7);
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         // Only 1 of 7 panel members ever votes -- and votes *against* the
@@ -5894,6 +6065,7 @@ mod tests {
         // vote for the depositor, one (minority) against.
         let jurors = stake_n_jurors(&env, &client, &sac, 3);
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         let salt = test_salt(&env);
@@ -5942,6 +6114,7 @@ mod tests {
         let colluding_juror = &jurors[0];
 
         let escrow_id = client.create_escrow(&depositor, &beneficiary, &1_000);
+        client.accept_escrow(&escrow_id, &beneficiary);
         client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
 
         // The colluding juror votes for the beneficiary (say, the side
@@ -5962,5 +6135,305 @@ mod tests {
             "a single juror's vote must not trivially decide the dispute"
         );
         assert_eq!(client.get_slash_count(colluding_juror), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // accept_escrow / cancel_escrow
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_create_escrow_starts_pending_acceptance() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        let escrow = read_escrow(&env, &client.address, escrow_id);
+        assert_eq!(escrow.status, EscrowStatus::PendingAcceptance);
+    }
+
+    #[test]
+    fn test_accept_escrow_moves_to_active() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
+
+        let escrow = read_escrow(&env, &client.address, escrow_id);
+        assert_eq!(escrow.status, EscrowStatus::Active);
+    }
+
+    #[test]
+    fn test_accept_escrow_emits_event_with_correct_fields() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
+
+        let (event_contract, event_topics, event_data) = env.events().all().last().unwrap();
+        assert_eq!(event_contract, client.address);
+
+        let expected_topics: soroban_sdk::Vec<soroban_sdk::Val> =
+            (symbol_short!("escrow"), symbol_short!("accept")).into_val(&env);
+        assert_eq!(event_topics, expected_topics);
+
+        let decoded = EscrowAccepted::try_from_val(&env, &event_data).unwrap();
+        assert_eq!(decoded.escrow_id, escrow_id);
+        assert_eq!(decoded.beneficiary, beneficiary);
+    }
+
+    #[test]
+    fn test_accept_escrow_rejects_non_beneficiary_caller() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+
+        // Not even the depositor may accept on the beneficiary's behalf.
+        let result = client.try_accept_escrow(&escrow_id, &depositor);
+        assert_eq!(result, Err(Ok(TrustFlowError::Unauthorized)));
+    }
+
+    #[test]
+    fn test_accept_escrow_rejects_already_accepted() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
+
+        let result = client.try_accept_escrow(&escrow_id, &beneficiary);
+        assert_eq!(result, Err(Ok(TrustFlowError::InvalidState)));
+    }
+
+    #[test]
+    fn test_accept_escrow_rejects_nonexistent_escrow() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, ..) = setup(&env, DEFAULT_SLASH_BPS);
+        let beneficiary = Address::random(&env);
+
+        let result = client.try_accept_escrow(&999, &beneficiary);
+        assert_eq!(result, Err(Ok(TrustFlowError::EscrowNotFound)));
+    }
+
+    #[test]
+    fn test_cancel_escrow_refunds_depositor_in_full() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        assert_eq!(balance(&env, &token_addr, &depositor), 0);
+        assert_eq!(balance(&env, &token_addr, &client.address), 500);
+
+        client.cancel_escrow(&escrow_id, &depositor);
+
+        assert_eq!(balance(&env, &token_addr, &depositor), 500);
+        assert_eq!(balance(&env, &token_addr, &client.address), 0);
+
+        let escrow = read_escrow(&env, &client.address, escrow_id);
+        assert_eq!(escrow.status, EscrowStatus::Cancelled);
+    }
+
+    #[test]
+    fn test_cancel_escrow_refunds_full_locked_amount_across_milestones() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 1_000);
+
+        let milestones = Vec::from_array(
+            &env,
+            [
+                Milestone {
+                    label: String::from_slice(&env, "M1"),
+                    amount: 400,
+                    approved: false,
+                    release_time: 0,
+                },
+                Milestone {
+                    label: String::from_slice(&env, "M2"),
+                    amount: 600,
+                    approved: false,
+                    release_time: 0,
+                },
+            ],
+        );
+        let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+
+        client.cancel_escrow(&escrow_id, &depositor);
+
+        assert_eq!(balance(&env, &token_addr, &depositor), 1_000);
+        assert_eq!(balance(&env, &token_addr, &client.address), 0);
+    }
+
+    #[test]
+    fn test_cancel_escrow_emits_event_with_correct_fields() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.cancel_escrow(&escrow_id, &depositor);
+
+        let (event_contract, event_topics, event_data) = env.events().all().last().unwrap();
+        assert_eq!(event_contract, client.address);
+
+        let expected_topics: soroban_sdk::Vec<soroban_sdk::Val> =
+            (symbol_short!("escrow"), symbol_short!("cancel")).into_val(&env);
+        assert_eq!(event_topics, expected_topics);
+
+        let decoded = EscrowCancelled::try_from_val(&env, &event_data).unwrap();
+        assert_eq!(decoded.escrow_id, escrow_id);
+        assert_eq!(decoded.depositor, depositor);
+        assert_eq!(decoded.amount_refunded, 500);
+    }
+
+    #[test]
+    fn test_cancel_escrow_rejects_non_depositor_caller() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+
+        // Not even the beneficiary may cancel on the depositor's behalf.
+        let result = client.try_cancel_escrow(&escrow_id, &beneficiary);
+        assert_eq!(result, Err(Ok(TrustFlowError::Unauthorized)));
+    }
+
+    #[test]
+    fn test_cancel_escrow_rejects_once_accepted() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.accept_escrow(&escrow_id, &beneficiary);
+
+        let result = client.try_cancel_escrow(&escrow_id, &depositor);
+        assert_eq!(result, Err(Ok(TrustFlowError::InvalidState)));
+
+        // Funds remain locked in the contract, not refunded.
+        assert_eq!(balance(&env, &token_addr, &depositor), 0);
+        assert_eq!(balance(&env, &token_addr, &client.address), 500);
+    }
+
+    #[test]
+    fn test_cancel_escrow_rejects_double_cancel() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.cancel_escrow(&escrow_id, &depositor);
+
+        let result = client.try_cancel_escrow(&escrow_id, &depositor);
+        assert_eq!(result, Err(Ok(TrustFlowError::InvalidState)));
+    }
+
+    #[test]
+    fn test_cancel_escrow_rejects_nonexistent_escrow() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, ..) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+
+        let result = client.try_cancel_escrow(&999, &depositor);
+        assert_eq!(result, Err(Ok(TrustFlowError::EscrowNotFound)));
+    }
+
+    #[test]
+    fn test_cancel_escrow_rejects_while_paused() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let admin: Address = env.as_contract(&client.address, || {
+            env.storage().instance().get(&DataKey::Admin).unwrap()
+        });
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.pause(&admin);
+
+        let result = client.try_cancel_escrow(&escrow_id, &depositor);
+        assert_eq!(result, Err(Ok(TrustFlowError::ContractPaused)));
+    }
+
+    #[test]
+    fn test_pending_acceptance_escrow_rejects_release_and_dispute() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        // Not yet accepted by the beneficiary.
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+
+        let release_result =
+            client.try_release_milestone_tranche(&escrow_id, &0u32, &500, &depositor);
+        assert_eq!(release_result, Err(Ok(TrustFlowError::InvalidState)));
+
+        let dispute_result =
+            client.try_raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+        assert_eq!(dispute_result, Err(Ok(TrustFlowError::InvalidState)));
     }
 }

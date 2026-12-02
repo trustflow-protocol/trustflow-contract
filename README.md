@@ -207,6 +207,18 @@ Previously, any positive stake was enough for a juror to be a candidate in `sele
 
 ---
 
+### Escrow Acceptance & Cancellation
+
+Previously, `create_escrow`/`init_escrow` moved an escrow straight to `Active` — there was no on-chain notion of the beneficiary agreeing to the work at all, so a depositor had no way to reclaim funds locked against a freelancer who never shows up, short of raising a dispute (which assumes a beneficiary who at least engages with the process).
+
+- **New escrow states**: `EscrowStatus` gains `PendingAcceptance` (the new initial state for both `create_escrow` and `init_escrow`) and a terminal `Cancelled`. No other entrypoint — `release_milestone_tranche`, `raise_dispute` — accepts a `PendingAcceptance` escrow; both already required `Active`, so this falls out of the existing status checks with no new logic there.
+- **`accept_escrow(escrow_id, caller)`**: the beneficiary moves their own escrow from `PendingAcceptance` to `Active`. Rejects a non-beneficiary caller (`Unauthorized`) or an escrow that isn't `PendingAcceptance` (`InvalidState`, including a double-accept). Emits `EscrowAccepted { escrow_id, beneficiary }`.
+- **`cancel_escrow(escrow_id, caller)`**: the depositor reclaims their funds in full, but *only* while the escrow is still `PendingAcceptance` — once the beneficiary has accepted, the depositor can no longer unilaterally pull out; from that point the only ways out are the normal milestone-release or dispute flow. Rejects a non-depositor caller (`Unauthorized`), an already-`Active`/`Cancelled` escrow (`InvalidState`), or a nonexistent one (`EscrowNotFound`). Emits `EscrowCancelled { escrow_id, depositor, amount_refunded }`.
+- **Accounting-before-transfer**: `cancel_escrow` persists the `Cancelled` status before issuing the refund transfer, matching the pattern used everywhere else funds move in this contract — if the transfer failed, Soroban rolls back the whole call, so there's no way to end up with a cancelled-but-unpaid or double-refunded escrow.
+- **No new dependencies.**
+
+---
+
 ## 🛡️ Security
 
 - Overflow checks enabled in all release builds.
