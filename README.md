@@ -131,6 +131,20 @@ Soroban archives `persistent` and `instance` storage entries once their time-to-
 
 ---
 
+### Weighted Random Juror Selection
+
+Letting every staked juror vote on every dispute doesn't scale — tallying cost grows with the whole registry, not with the dispute — and lets the largest stakers dominate every single ruling. `raise_dispute` now draws a panel of up to 7 jurors via Soroban's PRNG (`env.prng()`), weighted by stake: more stake means a higher chance of being drawn for any *one* dispute, but never a guaranteed seat, so smaller stakers still get a turn across many disputes. Only addresses in the drawn panel may `commit_vote` on that dispute.
+
+- **Registry**: `stake`/`unstake` maintain a `Vec<Address>` of every currently-staked juror, appending on a juror's first stake and removing once a balance drops back to zero. `raise_dispute` reads this to build the candidate pool. Selection runs once, at `raise_dispute` time — staking afterward makes a juror eligible for the *next* dispute raised, not one already in progress.
+- **Conflict of interest**: an escrow's own depositor and beneficiary are always excluded from the candidate pool for their own dispute, even if they're separately staked as jurors elsewhere.
+- **Algorithm**: classic weighted sampling without replacement — each draw picks a point uniformly in `[0, total_remaining_stake)` and walks the cumulative stake of the remaining candidates to find which one it lands on, then removes that candidate before the next draw. Runs up to 7 times (or until the candidate pool is exhausted, if smaller).
+- **Graceful scarcity**: `raise_dispute` never fails due to too few (or zero) eligible jurors — it simply selects whatever's available. An empty panel leaves that dispute unresolvable until someone stakes, the same end state as today when nobody ends up voting.
+- **Event**: `JurySelected { escrow_id, jurors }` is emitted once selection completes (`jurors` may be empty); `get_dispute_jurors(escrow_id)` exposes the panel directly for off-chain tooling.
+- **PRNG caveat**: per `soroban_sdk::prng`'s own warning, this PRNG is seeded from consensus data that is public and validator-influenced, so it must never be used to keep anything secret. Juror selection doesn't need secrecy — only unpredictability at the moment `raise_dispute` runs, before which no one (including validators deciding transaction order) knows which dispute is about to be raised — so this is a reasonable application of it.
+- **No new dependencies**: implemented entirely with `soroban_sdk::Env::prng()` and the existing storage/event primitives.
+
+---
+
 ## 🛡️ Security
 
 - Overflow checks enabled in all release builds.
