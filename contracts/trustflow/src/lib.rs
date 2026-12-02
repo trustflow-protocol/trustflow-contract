@@ -1052,13 +1052,11 @@ impl TrustFlow {
         if amount <= 0 {
             return Err(TrustFlowError::InvalidAmount);
         }
-        let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
-        token::Client::new(&env, &token).transfer(
-            &depositor,
-            &env.current_contract_address(),
-            &amount,
-        );
 
+        // Reserve the escrow ID (and so prove the counter won't overflow)
+        // *before* moving any funds — otherwise an overflow here would
+        // leave a depositor's tokens locked in the contract with no escrow
+        // record ever created to reclaim them against.
         let counter: u64 = env
             .storage()
             .instance()
@@ -1067,6 +1065,16 @@ impl TrustFlow {
         let id = counter
             .checked_add(1)
             .ok_or(TrustFlowError::ArithmeticOverflow)?;
+
+        let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        try_token_transfer(
+            &env,
+            &token,
+            &depositor,
+            &env.current_contract_address(),
+            amount,
+        )?;
+
         env.storage().instance().set(&DataKey::EscrowCounter, &id);
 
         let escrow_key = DataKey::Escrow(id);
@@ -1111,13 +1119,10 @@ impl TrustFlow {
             return Err(TrustFlowError::InvalidAmount);
         }
 
-        let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
-        token::Client::new(&env, &token).transfer(
-            &depositor,
-            &env.current_contract_address(),
-            &total_amount,
-        );
-
+        // Reserve the escrow ID (and so prove the counter won't overflow)
+        // *before* moving any funds — otherwise an overflow here would
+        // leave a depositor's tokens locked in the contract with no escrow
+        // record ever created to reclaim them against.
         let counter: u64 = env
             .storage()
             .instance()
@@ -1126,6 +1131,16 @@ impl TrustFlow {
         let id = counter
             .checked_add(1)
             .ok_or(TrustFlowError::ArithmeticOverflow)?;
+
+        let token: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+        try_token_transfer(
+            &env,
+            &token,
+            &depositor,
+            &env.current_contract_address(),
+            total_amount,
+        )?;
+
         env.storage().instance().set(&DataKey::EscrowCounter, &id);
 
         let escrow_key = DataKey::Escrow(id);
@@ -4783,5 +4798,461 @@ mod tests {
         );
         assert_eq!(client.get_stake(&first_timer), 9_000);
         assert_eq!(client.get_slash_count(&first_timer), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // init_escrow — comprehensive coverage
+    // -----------------------------------------------------------------------
+
+    fn single_milestone(env: &Env, amount: i128) -> Vec<Milestone> {
+        Vec::from_array(
+            env,
+            [Milestone {
+                label: String::from_slice(env, "M1"),
+                amount,
+                approved: false,
+                release_time: 0,
+            }],
+        )
+    }
+
+    #[test]
+    fn test_init_escrow_stores_correct_record_and_locks_funds() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let milestones = single_milestone(&env, 500);
+        let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+        assert_eq!(escrow_id, 1);
+
+        // Funds actually moved out of the depositor and into the contract —
+        // the core "fund lock-up" guarantee this issue is about.
+        assert_eq!(balance(&env, &token_addr, &depositor), 0);
+        assert_eq!(balance(&env, &token_addr, &client.address), 500);
+
+        let escrow = read_escrow(&env, &client.address, escrow_id);
+        assert_eq!(escrow.id, escrow_id);
+        assert_eq!(escrow.depositor, depositor);
+        assert_eq!(escrow.beneficiary, beneficiary);
+        assert_eq!(escrow.amount, 500);
+        assert_eq!(escrow.status, EscrowStatus::Active);
+        assert_eq!(escrow.milestones.len(), 1);
+        assert_eq!(escrow.milestones.get(0).unwrap().amount, 500);
+    }
+
+    #[test]
+    fn test_init_escrow_multiple_milestones_sum_to_total_and_are_preserved_in_order() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 1_000);
+
+        let milestones = Vec::from_array(
+            &env,
+            [
+                Milestone {
+                    label: String::from_slice(&env, "Design"),
+                    amount: 150,
+                    approved: false,
+                    release_time: 0,
+                },
+                Milestone {
+                    label: String::from_slice(&env, "Build"),
+                    amount: 600,
+                    approved: false,
+                    release_time: 100,
+                },
+                Milestone {
+                    label: String::from_slice(&env, "QA"),
+                    amount: 250,
+                    approved: false,
+                    release_time: 200,
+                },
+            ],
+        );
+        let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+
+        assert_eq!(balance(&env, &token_addr, &client.address), 1_000);
+        let escrow = read_escrow(&env, &client.address, escrow_id);
+        assert_eq!(escrow.amount, 1_000);
+        assert_eq!(escrow.milestones.len(), 3);
+        assert_eq!(
+            escrow.milestones.get(0).unwrap().label,
+            String::from_slice(&env, "Design")
+        );
+        assert_eq!(escrow.milestones.get(0).unwrap().amount, 150);
+        assert_eq!(
+            escrow.milestones.get(1).unwrap().label,
+            String::from_slice(&env, "Build")
+        );
+        assert_eq!(escrow.milestones.get(1).unwrap().amount, 600);
+        assert_eq!(escrow.milestones.get(1).unwrap().release_time, 100);
+        assert_eq!(
+            escrow.milestones.get(2).unwrap().label,
+            String::from_slice(&env, "QA")
+        );
+        assert_eq!(escrow.milestones.get(2).unwrap().amount, 250);
+    }
+
+    #[test]
+    fn test_init_escrow_rejects_empty_milestones() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let result = client.try_init_escrow(&depositor, &beneficiary, &Vec::new(&env));
+        assert_eq!(result, Err(Ok(TrustFlowError::InvalidAmount)));
+
+        // No funds may move on a rejected escrow.
+        assert_eq!(balance(&env, &token_addr, &depositor), 500);
+        assert_eq!(balance(&env, &token_addr, &client.address), 0);
+    }
+
+    #[test]
+    fn test_init_escrow_rejects_zero_amount_milestone() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let milestones = single_milestone(&env, 0);
+        let result = client.try_init_escrow(&depositor, &beneficiary, &milestones);
+        assert_eq!(result, Err(Ok(TrustFlowError::InvalidAmount)));
+        assert_eq!(balance(&env, &token_addr, &depositor), 500);
+    }
+
+    #[test]
+    fn test_init_escrow_rejects_negative_amount_milestone() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let milestones = single_milestone(&env, -100);
+        let result = client.try_init_escrow(&depositor, &beneficiary, &milestones);
+        assert_eq!(result, Err(Ok(TrustFlowError::InvalidAmount)));
+        assert_eq!(balance(&env, &token_addr, &depositor), 500);
+    }
+
+    #[test]
+    fn test_init_escrow_rejects_any_invalid_milestone_in_a_mixed_list() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 1_000);
+
+        // First milestone is valid; the second (zero amount) must still
+        // cause the whole call to fail — not just be skipped.
+        let milestones = Vec::from_array(
+            &env,
+            [
+                Milestone {
+                    label: String::from_slice(&env, "Valid"),
+                    amount: 400,
+                    approved: false,
+                    release_time: 0,
+                },
+                Milestone {
+                    label: String::from_slice(&env, "Invalid"),
+                    amount: 0,
+                    approved: false,
+                    release_time: 0,
+                },
+            ],
+        );
+        let result = client.try_init_escrow(&depositor, &beneficiary, &milestones);
+        assert_eq!(result, Err(Ok(TrustFlowError::InvalidAmount)));
+
+        // Nothing must have moved or been recorded — including the
+        // escrow counter, verified indirectly: the next successful escrow
+        // still gets ID 1, proving this rejected attempt never advanced it.
+        assert_eq!(balance(&env, &token_addr, &depositor), 1_000);
+        let good_milestones = single_milestone(&env, 400);
+        let escrow_id = client.init_escrow(&depositor, &beneficiary, &good_milestones);
+        assert_eq!(escrow_id, 1);
+    }
+
+    #[test]
+    fn test_init_escrow_rejects_sum_overflow() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, _sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+
+        // Two milestones whose sum overflows i128.
+        let milestones = Vec::from_array(
+            &env,
+            [
+                Milestone {
+                    label: String::from_slice(&env, "A"),
+                    amount: i128::MAX,
+                    approved: false,
+                    release_time: 0,
+                },
+                Milestone {
+                    label: String::from_slice(&env, "B"),
+                    amount: i128::MAX,
+                    approved: false,
+                    release_time: 0,
+                },
+            ],
+        );
+        let result = client.try_init_escrow(&depositor, &beneficiary, &milestones);
+        assert_eq!(result, Err(Ok(TrustFlowError::ArithmeticOverflow)));
+    }
+
+    #[test]
+    fn test_init_escrow_rejects_insufficient_depositor_balance() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 99); // less than the 100 the milestone requires
+
+        let milestones = single_milestone(&env, 100);
+        let result = client.try_init_escrow(&depositor, &beneficiary, &milestones);
+        assert_eq!(result, Err(Ok(TrustFlowError::TokenTransferFailed)));
+
+        // A graceful typed error, not a panic/trap — and no partial lock-up:
+        // the depositor's balance is untouched and nothing was recorded.
+        assert_eq!(balance(&env, &token_addr, &depositor), 99);
+        assert_eq!(balance(&env, &token_addr, &client.address), 0);
+        let good_milestones = single_milestone(&env, 99);
+        let escrow_id = client.init_escrow(&depositor, &beneficiary, &good_milestones);
+        assert_eq!(
+            escrow_id, 1,
+            "the failed attempt must not have advanced the escrow counter"
+        );
+    }
+
+    #[test]
+    fn test_init_escrow_rejects_while_paused() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let admin: Address = env.as_contract(&client.address, || {
+            env.storage().instance().get(&DataKey::Admin).unwrap()
+        });
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        client.pause(&admin);
+
+        let milestones = single_milestone(&env, 500);
+        let result = client.try_init_escrow(&depositor, &beneficiary, &milestones);
+        assert_eq!(result, Err(Ok(TrustFlowError::ContractPaused)));
+        assert_eq!(balance(&env, &token_addr, &depositor), 500);
+    }
+
+    #[test]
+    fn test_init_escrow_emits_event_with_correct_fields() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 750);
+
+        let milestones = single_milestone(&env, 750);
+        let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+
+        let (event_contract, event_topics, event_data) = env.events().all().last().unwrap();
+        assert_eq!(event_contract, client.address);
+
+        let expected_topics: soroban_sdk::Vec<soroban_sdk::Val> =
+            (symbol_short!("escrow"), symbol_short!("init")).into_val(&env);
+        assert_eq!(event_topics, expected_topics);
+
+        let decoded = EscrowInitialized::try_from_val(&env, &event_data).unwrap();
+        assert_eq!(decoded.escrow_id, escrow_id);
+        assert_eq!(decoded.depositor, depositor);
+        assert_eq!(decoded.beneficiary, beneficiary);
+        assert_eq!(decoded.amount, 750);
+    }
+
+    #[test]
+    fn test_init_escrow_snapshots_fee_config_at_creation_time() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let admin: Address = env.as_contract(&client.address, || {
+            env.storage().instance().get(&DataKey::Admin).unwrap()
+        });
+        client.set_fee_bps(&admin, &250);
+        let new_treasury = Address::random(&env);
+        client.set_treasury(&admin, &new_treasury);
+
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let milestones = single_milestone(&env, 500);
+        let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+
+        let fee_config = read_escrow_fee_config(&env, &client.address, escrow_id);
+        assert_eq!(fee_config.fee_bps, 250);
+        assert_eq!(fee_config.treasury, new_treasury);
+    }
+
+    #[test]
+    fn test_init_escrow_counter_increments_independently_across_calls() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor_a = Address::random(&env);
+        let beneficiary_a = Address::random(&env);
+        let depositor_b = Address::random(&env);
+        let beneficiary_b = Address::random(&env);
+        mint(&sac, &depositor_a, 300);
+        mint(&sac, &depositor_b, 700);
+
+        let id_a = client.init_escrow(&depositor_a, &beneficiary_a, &single_milestone(&env, 300));
+        let id_b = client.init_escrow(&depositor_b, &beneficiary_b, &single_milestone(&env, 700));
+
+        assert_eq!(id_a, 1);
+        assert_eq!(id_b, 2);
+
+        // Each escrow's own record is independent — no cross-contamination.
+        let escrow_a = read_escrow(&env, &client.address, id_a);
+        let escrow_b = read_escrow(&env, &client.address, id_b);
+        assert_eq!(escrow_a.depositor, depositor_a);
+        assert_eq!(escrow_a.amount, 300);
+        assert_eq!(escrow_b.depositor, depositor_b);
+        assert_eq!(escrow_b.amount, 700);
+    }
+
+    #[test]
+    fn test_init_escrow_counter_overflow_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        // Force the counter to its maximum so the next increment overflows.
+        env.as_contract(&client.address, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::EscrowCounter, &u64::MAX);
+        });
+
+        let milestones = single_milestone(&env, 500);
+        let result = client.try_init_escrow(&depositor, &beneficiary, &milestones);
+        assert_eq!(result, Err(Ok(TrustFlowError::ArithmeticOverflow)));
+
+        // The counter overflow must be caught *before* any funds move —
+        // otherwise a depositor's tokens would end up locked in the
+        // contract with no escrow record ever created to reclaim them
+        // against. (This ordering was a real bug this test caught: the ID
+        // is now reserved before the token transfer, not after.)
+        assert_eq!(balance(&env, &token_addr, &depositor), 500);
+        assert_eq!(balance(&env, &token_addr, &client.address), 0);
+    }
+
+    #[test]
+    fn test_create_escrow_counter_overflow_rejected_before_moving_funds() {
+        // create_escrow shares init_escrow's counter/transfer ordering fix —
+        // one regression test here to lock that in too, even though this
+        // issue's primary focus is init_escrow's own coverage.
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        env.as_contract(&client.address, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::EscrowCounter, &u64::MAX);
+        });
+
+        let result = client.try_create_escrow(&depositor, &beneficiary, &500);
+        assert_eq!(result, Err(Ok(TrustFlowError::ArithmeticOverflow)));
+        assert_eq!(balance(&env, &token_addr, &depositor), 500);
+        assert_eq!(balance(&env, &token_addr, &client.address), 0);
+    }
+
+    #[test]
+    fn test_create_escrow_rejects_insufficient_depositor_balance_gracefully() {
+        // create_escrow shares init_escrow's try_token_transfer fix — one
+        // regression test here too, confirming insufficient balance returns
+        // a typed error instead of an uncaught panic.
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 99);
+
+        let result = client.try_create_escrow(&depositor, &beneficiary, &100);
+        assert_eq!(result, Err(Ok(TrustFlowError::TokenTransferFailed)));
+        assert_eq!(balance(&env, &token_addr, &depositor), 99);
+    }
+
+    #[test]
+    fn test_init_escrow_stores_milestone_flags_exactly_as_given() {
+        // Documents current (permissive) behavior: init_escrow trusts the
+        // caller-supplied `approved`/`release_time` fields as-is rather
+        // than resetting them. Not a judgment on whether that's ideal —
+        // just locking in what the contract actually does today so a
+        // future change to this is a deliberate, visible diff here.
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let milestones = Vec::from_array(
+            &env,
+            [Milestone {
+                label: String::from_slice(&env, "Pre-approved"),
+                amount: 500,
+                approved: true,
+                release_time: 12_345,
+            }],
+        );
+        let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+
+        let escrow = read_escrow(&env, &client.address, escrow_id);
+        let stored = escrow.milestones.get(0).unwrap();
+        assert!(stored.approved);
+        assert_eq!(stored.release_time, 12_345);
     }
 }

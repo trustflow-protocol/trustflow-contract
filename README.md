@@ -164,6 +164,16 @@ Minority-voter slashing already existed, but at a single flat `slash_bps` rate n
 
 ---
 
+### `init_escrow` Test Coverage & Two Fund-Lock-Up Fixes
+
+Added comprehensive unit tests for `init_escrow` — the escrow record it stores, multi-milestone sums and ordering, event emission, the fee-config snapshot, the escrow counter incrementing independently across calls, and every rejection path (empty/zero/negative milestone amounts, a mix of valid and invalid milestones in one list, sum overflow, a paused contract). Writing the "zero edge cases for fund lock-up" cases surfaced two real gaps, fixed alongside the tests (both also covered by `create_escrow`, which has the identical pattern):
+
+- **Insufficient depositor balance was an uncaught panic, not a typed error.** `init_escrow`/`create_escrow` called the token client's raw, infallible `transfer()` directly, unlike `release_milestone_tranche`, which already used the existing `try_token_transfer` helper. Switched both to `try_token_transfer`, so insufficient balance now returns `TrustFlowError::TokenTransferFailed` gracefully instead of trapping.
+- **A counter overflow could lock funds with no escrow record to reclaim them against.** Both functions transferred the depositor's funds *before* incrementing the escrow-ID counter; if that increment overflowed (`u64::MAX` escrows — astronomically unlikely, but a real correctness edge case), the funds had already moved into the contract with no `EscrowRecord` ever created. Reordered both so the ID is reserved (and the overflow check runs) *before* any token transfer.
+- **No new dependencies.**
+
+---
+
 ## 🛡️ Security
 
 - Overflow checks enabled in all release builds.
