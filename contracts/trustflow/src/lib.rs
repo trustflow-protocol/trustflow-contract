@@ -58,6 +58,32 @@ const LEDGERS_PER_DAY: u32 = 17_280;
 const COMMIT_WINDOW_LEDGERS: u32 = LEDGERS_PER_DAY;
 const REVEAL_WINDOW_LEDGERS: u32 = LEDGERS_PER_DAY;
 
+// ---------------------------------------------------------------------------
+// Weighted random juror selection
+// ---------------------------------------------------------------------------
+//
+// Letting every staked juror vote on every dispute doesn't scale (tallying
+// cost grows with the whole registry, not with the dispute) and lets the
+// largest stakers dominate every single ruling. Instead, `raise_dispute`
+// draws a panel via Soroban's PRNG (`env.prng()`), weighted by stake — more
+// stake means a higher chance of being drawn for any *one* dispute, but
+// doesn't guarantee a seat, so smaller stakers still get a turn across many
+// disputes. Only addresses in the drawn panel (`DataKey::DisputeJurors`) may
+// `commit_vote`.
+//
+// See the module-level warning in `soroban_sdk::prng`: this PRNG is seeded
+// from consensus data that's public and validator-influenced, so it must
+// never be used to keep anything secret. Juror selection doesn't need
+// secrecy — only unpredictability at the moment `raise_dispute` runs, before
+// which no one (including validators deciding transaction order) knows which
+// dispute is about to be raised — so this is a reasonable application of it.
+
+/// Target panel size for a dispute's juror selection. Odd, matching common
+/// real-world jury sizes, so a simple majority is only ever a tie when the
+/// eligible pool is smaller than this (ties already favour the depositor,
+/// see `resolve_dispute`).
+const JUROR_PANEL_SIZE: u32 = 7;
+
 /// Hashes a `(vote, salt)` pair into the commitment format used by
 /// `commit_vote`/`reveal_vote`: `sha256(vote_byte ++ salt)`.
 ///
@@ -237,6 +263,9 @@ pub enum TrustFlowError {
     ContractPaused = 22,
     /// `release_milestone_tranche` called before the milestone's time-lock has expired.
     MilestoneTimeLocked = 23,
+    /// `commit_vote` called by a staked juror who was not drawn into this
+    /// dispute's panel by the weighted random selection in `raise_dispute`.
+    NotSelectedJuror = 24,
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +344,17 @@ pub struct MilestoneTrancheReleased {
     pub escrow_released: i128,
     pub beneficiary: Address,
     pub treasury: Address,
+}
+
+/// Emitted by [`TrustFlow::raise_dispute`] once weighted random selection
+/// has drawn the dispute's juror panel. `jurors` may be empty if no eligible
+/// candidates existed (the dispute then can never be resolved — the same
+/// end state as today when nobody ends up voting).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct JurySelected {
+    pub escrow_id: u64,
+    pub jurors: Vec<Address>,
 }
 
 /// Emitted by [`TrustFlow::commit_vote`]. Carries no vote information —
@@ -437,6 +477,19 @@ pub enum DataKey {
     JurorVote(VoteKey),
     /// How many times a juror has been slashed (u32)
     JurorSlashCount(Address),
+    /// All addresses currently holding a positive stake (Vec<Address>).
+    /// Maintained by `stake` (appended on a juror's first stake) and
+    /// `unstake` (removed once a balance drops to zero); read by
+    /// `raise_dispute` to build the weighted-selection candidate pool. A
+    /// single Vec means registry maintenance and selection are both O(n) in
+    /// the total number of distinct stakers — acceptable at the scale this
+    /// contract targets, but worth revisiting if the juror pool ever grows
+    /// into the thousands.
+    JurorRegistry,
+    /// The panel of jurors weighted-randomly selected for a dispute at
+    /// `raise_dispute` time (Vec<Address>). Only addresses in this list may
+    /// `commit_vote` on the dispute.
+    DisputeJurors(u64),
     /// Whether sensitive contract operations are emergency paused (bool)
     Paused,
     /// Granular role: address authorized to trigger emergency pause (Address)
@@ -456,6 +509,91 @@ fn require_not_paused(env: &Env) -> Result<(), TrustFlowError> {
     } else {
         Ok(())
     }
+}
+
+/// Weighted-random selection, without replacement, of up to
+/// [`JUROR_PANEL_SIZE`] addresses from [`DataKey::JurorRegistry`] —
+/// excluding `exclude_a`/`exclude_b` (an escrow's depositor/beneficiary,
+/// who must never sit in judgment of their own dispute). Each remaining
+/// candidate's chance of being drawn on a given round is proportional to
+/// its current stake. Returns fewer than `JUROR_PANEL_SIZE` (down to zero)
+/// if the eligible pool is smaller.
+fn select_jury(
+    env: &Env,
+    exclude_a: &Address,
+    exclude_b: &Address,
+) -> Result<Vec<Address>, TrustFlowError> {
+    let registry: Vec<Address> = env
+        .storage()
+        .instance()
+        .get(&DataKey::JurorRegistry)
+        .unwrap_or_else(|| Vec::new(env));
+
+    // Candidate pool: (address, stake) for every registered juror except
+    // the two disputing parties.
+    let mut candidates: Vec<(Address, i128)> = Vec::new(env);
+    for addr in registry.iter() {
+        if addr == *exclude_a || addr == *exclude_b {
+            continue;
+        }
+        let stake: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::JurorStake(addr.clone()))
+            .unwrap_or(0);
+        if stake > 0 {
+            candidates.push_back((addr, stake));
+        }
+    }
+
+    let panel_size = core::cmp::min(JUROR_PANEL_SIZE, candidates.len());
+    let mut selected: Vec<Address> = Vec::new(env);
+
+    for _ in 0..panel_size {
+        let mut total_weight: i128 = 0;
+        for i in 0..candidates.len() {
+            let (_, weight) = candidates.get(i).unwrap();
+            total_weight = total_weight
+                .checked_add(weight)
+                .ok_or(TrustFlowError::ArithmeticOverflow)?;
+        }
+        // Unreachable in practice: `panel_size <= candidates.len()`, so at
+        // least one (positive-stake) candidate always remains here — kept
+        // as a guard anyway since `u64_in_range` panics on an empty range.
+        if total_weight <= 0 {
+            break;
+        }
+        let total_weight_u64: u64 = total_weight
+            .try_into()
+            .map_err(|_| TrustFlowError::ArithmeticOverflow)?;
+
+        // Draw a point in [0, total_weight) and walk the cumulative stake
+        // to find which candidate it lands on — classic weighted sampling.
+        let draw = env.prng().u64_in_range(0..total_weight_u64);
+
+        let mut cumulative: i128 = 0;
+        let mut picked: Option<u32> = None;
+        for i in 0..candidates.len() {
+            let (_, weight) = candidates.get(i).unwrap();
+            cumulative = cumulative
+                .checked_add(weight)
+                .ok_or(TrustFlowError::ArithmeticOverflow)?;
+            if draw < cumulative as u64 {
+                picked = Some(i);
+                break;
+            }
+        }
+
+        // `cumulative` reaches `total_weight` by the final candidate and
+        // `draw < total_weight_u64`, so `picked` is always `Some` here.
+        if let Some(idx) = picked {
+            let (addr, _) = candidates.get(idx).unwrap();
+            selected.push_back(addr);
+            candidates.remove(idx);
+        }
+    }
+
+    Ok(selected)
 }
 
 // ---------------------------------------------------------------------------
@@ -732,6 +870,24 @@ impl TrustFlow {
         env.storage().persistent().set(&key, &new_total);
         extend_persistent_ttl(&env, &key);
 
+        // First stake (or re-staking after a full withdrawal) — add to the
+        // juror-selection registry. Defensively checks `contains` rather
+        // than relying solely on `prev == 0`, so a bug elsewhere can never
+        // produce a duplicate entry.
+        if prev == 0 {
+            let mut registry: Vec<Address> = env
+                .storage()
+                .instance()
+                .get(&DataKey::JurorRegistry)
+                .unwrap_or_else(|| Vec::new(&env));
+            if !registry.contains(&juror) {
+                registry.push_back(juror.clone());
+                env.storage()
+                    .instance()
+                    .set(&DataKey::JurorRegistry, &registry);
+            }
+        }
+
         env.events().publish(
             (symbol_short!("stake"), symbol_short!("staked")),
             Staked {
@@ -761,6 +917,22 @@ impl TrustFlow {
             .ok_or(TrustFlowError::ArithmeticOverflow)?;
         env.storage().persistent().set(&key, &remaining);
         extend_persistent_ttl(&env, &key);
+
+        // Fully withdrawn — drop from the juror-selection registry so a
+        // zero-stake address is never drawn into a future panel.
+        if remaining == 0 {
+            let mut registry: Vec<Address> = env
+                .storage()
+                .instance()
+                .get(&DataKey::JurorRegistry)
+                .unwrap_or_else(|| Vec::new(&env));
+            if let Some(idx) = registry.first_index_of(&juror) {
+                registry.remove(idx);
+                env.storage()
+                    .instance()
+                    .set(&DataKey::JurorRegistry, &registry);
+            }
+        }
 
         env.events().publish(
             (symbol_short!("stake"), symbol_short!("unstaked")),
@@ -1151,7 +1323,33 @@ impl TrustFlow {
             },
         );
         extend_persistent_ttl(&env, &dispute_key);
+
+        // Weighted-random juror selection — see the module comment above
+        // `JUROR_PANEL_SIZE`. Never rejects the dispute itself even if the
+        // panel comes back empty (no eligible jurors yet): that leaves the
+        // dispute unresolvable until someone stakes, the same end state as
+        // today when nobody ends up voting.
+        let jurors = select_jury(&env, &escrow.depositor, &escrow.beneficiary)?;
+        let jurors_key = DataKey::DisputeJurors(escrow_id);
+        env.storage().persistent().set(&jurors_key, &jurors);
+        extend_persistent_ttl(&env, &jurors_key);
+
+        env.events().publish(
+            (symbol_short!("dispute"), symbol_short!("jury")),
+            JurySelected { escrow_id, jurors },
+        );
+
         Ok(())
+    }
+
+    /// Return the weighted-random juror panel selected for a dispute at
+    /// `raise_dispute` time, or an empty list if none has been raised (or
+    /// none were eligible when it was).
+    pub fn get_dispute_jurors(env: Env, escrow_id: u64) -> Vec<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DisputeJurors(escrow_id))
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     /// Commit to a vote on an open dispute, without revealing it.
@@ -1201,6 +1399,15 @@ impl TrustFlow {
         }
         if env.ledger().sequence() >= dispute.commit_deadline {
             return Err(TrustFlowError::CommitPhaseEnded);
+        }
+
+        let jurors: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::DisputeJurors(escrow_id))
+            .unwrap_or_else(|| Vec::new(&env));
+        if !jurors.contains(&juror) {
+            return Err(TrustFlowError::NotSelectedJuror);
         }
 
         let commit_key = DataKey::JurorCommit(VoteKey {
@@ -3433,15 +3640,18 @@ mod tests {
         client.release_milestone_tranche(&escrow_id, &0u32, &400, &depositor);
         let beneficiary_balance_after_partial = balance(&env, &token_addr, &beneficiary);
 
+        // Juror must be staked (and so eligible for weighted selection)
+        // before the dispute is raised — selection happens once, at
+        // `raise_dispute` time.
+        let juror = Address::random(&env);
+        mint(&sac, &juror, 500);
+        client.stake(&juror, &500);
+
         client.raise_dispute(
             &escrow_id,
             &depositor,
             &String::from_slice(&env, "scope changed"),
         );
-
-        let juror = Address::random(&env);
-        mint(&sac, &juror, 500);
-        client.stake(&juror, &500);
 
         let salt = test_salt(&env);
         let commitment = hash_vote(&env, false, &salt);
@@ -3866,5 +4076,292 @@ mod tests {
         client.release_milestone_tranche(&escrow_id, &0u32, &50_000, &depositor);
 
         assert_eq!(balance(&env, &token_addr, &beneficiary), 49_750);
+    }
+
+    // -----------------------------------------------------------------------
+    // Weighted random juror selection
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_jury_selection_includes_everyone_when_pool_fits_in_one_panel() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let j1 = Address::random(&env);
+        let j2 = Address::random(&env);
+        let j3 = Address::random(&env);
+        for j in [&j1, &j2, &j3] {
+            mint(&sac, j, 100);
+            client.stake(j, &100);
+        }
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        let jurors = client.get_dispute_jurors(&escrow_id);
+        assert_eq!(jurors.len(), 3);
+        for j in [&j1, &j2, &j3] {
+            assert!(
+                jurors.contains(j),
+                "expected {:?} to be selected when the whole pool fits in one panel",
+                j
+            );
+        }
+    }
+
+    #[test]
+    fn test_jury_selection_caps_at_panel_size_with_no_duplicates() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        // More candidates than JUROR_PANEL_SIZE (7).
+        let mut jurors_staked: std::vec::Vec<Address> = std::vec::Vec::new();
+        for _ in 0..10 {
+            let j = Address::random(&env);
+            mint(&sac, &j, 100);
+            client.stake(&j, &100);
+            jurors_staked.push(j);
+        }
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        let panel = client.get_dispute_jurors(&escrow_id);
+        assert_eq!(panel.len(), JUROR_PANEL_SIZE);
+
+        // No duplicates, and everyone selected actually staked.
+        let mut seen: std::vec::Vec<Address> = std::vec::Vec::new();
+        for j in panel.iter() {
+            assert!(
+                jurors_staked.contains(&j),
+                "selected juror must come from the staked pool"
+            );
+            assert!(
+                !seen.contains(&j),
+                "juror selected twice without replacement"
+            );
+            seen.push(j);
+        }
+    }
+
+    #[test]
+    fn test_jury_selection_excludes_disputing_parties() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 1_500);
+        mint(&sac, &beneficiary, 1_000);
+
+        // Both disputing parties also happen to be staked jurors elsewhere —
+        // neither may be drawn into their own dispute's panel.
+        client.stake(&depositor, &1_000);
+        client.stake(&beneficiary, &1_000);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        let jurors = client.get_dispute_jurors(&escrow_id);
+        assert!(
+            jurors.is_empty(),
+            "neither disputing party may be selected as a juror on their own case, got {:?}",
+            jurors
+        );
+    }
+
+    #[test]
+    fn test_jury_selection_empty_when_no_eligible_jurors() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        assert!(client.get_dispute_jurors(&escrow_id).is_empty());
+    }
+
+    #[test]
+    fn test_get_dispute_jurors_empty_before_any_dispute() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _token_addr, _sac) = setup(&env, DEFAULT_SLASH_BPS);
+
+        assert!(client.get_dispute_jurors(&999u64).is_empty());
+    }
+
+    #[test]
+    fn test_jury_selected_event_emitted() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let juror = Address::random(&env);
+        mint(&sac, &juror, 100);
+        client.stake(&juror, &100);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        let (event_contract, event_topics, event_data) = env.events().all().last().unwrap();
+        assert_eq!(event_contract, client.address);
+
+        let expected_topics: soroban_sdk::Vec<soroban_sdk::Val> =
+            (symbol_short!("dispute"), symbol_short!("jury")).into_val(&env);
+        assert_eq!(event_topics, expected_topics);
+
+        let decoded = JurySelected::try_from_val(&env, &event_data).unwrap();
+        assert_eq!(decoded.escrow_id, escrow_id);
+        assert_eq!(decoded.jurors.len(), 1);
+        assert!(decoded.jurors.contains(&juror));
+    }
+
+    #[test]
+    fn test_commit_vote_rejects_staked_juror_not_on_the_panel() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        // More candidates than JUROR_PANEL_SIZE guarantees at least one is
+        // left out of the panel.
+        let mut jurors_staked: std::vec::Vec<Address> = std::vec::Vec::new();
+        for _ in 0..10 {
+            let j = Address::random(&env);
+            mint(&sac, &j, 100);
+            client.stake(&j, &100);
+            jurors_staked.push(j);
+        }
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        let panel = client.get_dispute_jurors(&escrow_id);
+        let excluded = jurors_staked
+            .iter()
+            .find(|j| !panel.contains(*j))
+            .expect("with 10 candidates and a 7-seat panel at least one must be excluded");
+
+        let commitment = hash_vote(&env, true, &test_salt(&env));
+        let result = client.try_commit_vote(&escrow_id, excluded, &commitment);
+        assert_eq!(result, Err(Ok(TrustFlowError::NotSelectedJuror)));
+    }
+
+    #[test]
+    fn test_jury_selection_weights_toward_higher_stake() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+
+        // One whale vastly outweighs nine minnows, and the panel (7) leaves
+        // only 3 of the 10 candidates out — if selection weren't actually
+        // weighted by stake, the whale would be excluded from a meaningful
+        // fraction of trials, same as any minnow.
+        let whale = Address::random(&env);
+        mint(&sac, &whale, 1_000_000);
+        client.stake(&whale, &1_000_000);
+
+        let mut minnows: std::vec::Vec<Address> = std::vec::Vec::new();
+        for _ in 0..9 {
+            let m = Address::random(&env);
+            mint(&sac, &m, 1);
+            client.stake(&m, &1);
+            minnows.push(m);
+        }
+
+        let mut whale_selected_count = 0u32;
+        let mut distinct_minnows_selected: std::vec::Vec<Address> = std::vec::Vec::new();
+        const TRIALS: u32 = 30;
+
+        for _ in 0..TRIALS {
+            let depositor = Address::random(&env);
+            let beneficiary = Address::random(&env);
+            mint(&sac, &depositor, 500);
+            let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+            client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+            let panel = client.get_dispute_jurors(&escrow_id);
+            assert_eq!(panel.len(), JUROR_PANEL_SIZE);
+
+            if panel.contains(&whale) {
+                whale_selected_count += 1;
+            }
+            for m in &minnows {
+                if panel.contains(m) && !distinct_minnows_selected.contains(m) {
+                    distinct_minnows_selected.push(m.clone());
+                }
+            }
+        }
+
+        // The whale's stake so overwhelmingly dominates the total that it
+        // should be drawn into virtually every panel.
+        assert!(
+            whale_selected_count >= TRIALS - 1,
+            "expected the whale to be selected in nearly all {TRIALS} trials, got {whale_selected_count}"
+        );
+        // With 9 minnows and only 3 non-whale seats per panel across 30
+        // trials, a real weighted-random draw should vary who fills those
+        // seats rather than deterministically picking the same ones.
+        assert!(
+            distinct_minnows_selected.len() > 3,
+            "expected panel composition to vary across trials, only ever saw {} distinct minnows",
+            distinct_minnows_selected.len()
+        );
+    }
+
+    #[test]
+    fn test_stake_after_unstake_to_zero_re_enters_registry() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let juror = Address::random(&env);
+        mint(&sac, &juror, 200);
+        client.stake(&juror, &100);
+        client.unstake(&juror, &100); // back down to zero — removed from the registry
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+        assert!(
+            client.get_dispute_jurors(&escrow_id).is_empty(),
+            "a fully-unstaked juror must not be selected"
+        );
+
+        // Re-stake for a second dispute — must be eligible again.
+        client.stake(&juror, &100);
+        let depositor2 = Address::random(&env);
+        let beneficiary2 = Address::random(&env);
+        mint(&sac, &depositor2, 500);
+        let escrow_id2 = client.create_escrow(&depositor2, &beneficiary2, &500);
+        client.raise_dispute(&escrow_id2, &depositor2, &String::from_slice(&env, "test"));
+        assert!(client.get_dispute_jurors(&escrow_id2).contains(&juror));
     }
 }
