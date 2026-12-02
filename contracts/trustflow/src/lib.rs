@@ -21,6 +21,16 @@ const MAX_FEE_BPS: u32 = 1_000;
 /// Denominator basis points are expressed against (10_000 bps = 100%).
 const BPS_DENOMINATOR: i128 = 10_000;
 
+/// Default minimum stake (in the configured stake token's base units) a
+/// juror must hold to be eligible for weighted random selection — "100
+/// USDC" per the issue this implements. Like every other amount in this
+/// contract, the unit is whatever the deployer's configured [`DataKey::Token`]
+/// uses; this default of 100 matches the scale every other stake amount in
+/// this codebase's test suite already uses. Admin-configurable via
+/// [`TrustFlow::set_min_juror_stake`] for deployments on a token where 100
+/// base units means something different.
+const DEFAULT_MIN_JUROR_STAKE: i128 = 100;
+
 // ---------------------------------------------------------------------------
 // State archival / TTL bump strategy
 // ---------------------------------------------------------------------------
@@ -488,6 +498,10 @@ pub enum DataKey {
     Token,
     /// Slash rate in basis points
     SlashBps,
+    /// Minimum stake (in the configured token's base units) a juror must
+    /// hold to be eligible for weighted random selection, admin-configurable
+    /// via `set_min_juror_stake`.
+    MinJurorStake,
     /// Counter for generating unique escrow IDs
     EscrowCounter,
     /// Global default protocol fee in basis points, admin-configurable via
@@ -563,10 +577,14 @@ fn require_not_paused(env: &Env) -> Result<(), TrustFlowError> {
 /// Weighted-random selection, without replacement, of up to
 /// [`JUROR_PANEL_SIZE`] addresses from [`DataKey::JurorRegistry`] —
 /// excluding `exclude_a`/`exclude_b` (an escrow's depositor/beneficiary,
-/// who must never sit in judgment of their own dispute). Each remaining
-/// candidate's chance of being drawn on a given round is proportional to
-/// its current stake. Returns fewer than `JUROR_PANEL_SIZE` (down to zero)
-/// if the eligible pool is smaller.
+/// who must never sit in judgment of their own dispute) and any juror
+/// whose stake is below [`DataKey::MinJurorStake`] (see
+/// `TrustFlow::get_min_juror_stake`/`set_min_juror_stake`) — staking
+/// something is enough to be *registered*, but not enough to be *eligible
+/// for selection* unless it clears this bar. Each remaining candidate's
+/// chance of being drawn on a given round is proportional to its current
+/// stake. Returns fewer than `JUROR_PANEL_SIZE` (down to zero) if the
+/// eligible pool is smaller.
 fn select_jury(
     env: &Env,
     exclude_a: &Address,
@@ -577,9 +595,14 @@ fn select_jury(
         .instance()
         .get(&DataKey::JurorRegistry)
         .unwrap_or_else(|| Vec::new(env));
+    let min_stake: i128 = env
+        .storage()
+        .instance()
+        .get(&DataKey::MinJurorStake)
+        .unwrap_or(DEFAULT_MIN_JUROR_STAKE);
 
     // Candidate pool: (address, stake) for every registered juror except
-    // the two disputing parties.
+    // the two disputing parties and anyone under the minimum stake.
     let mut candidates: Vec<(Address, i128)> = Vec::new(env);
     for addr in registry.iter() {
         if addr == *exclude_a || addr == *exclude_b {
@@ -590,7 +613,7 @@ fn select_jury(
             .persistent()
             .get(&DataKey::JurorStake(addr.clone()))
             .unwrap_or(0);
-        if stake > 0 {
+        if stake >= min_stake && stake > 0 {
             candidates.push_back((addr, stake));
         }
     }
@@ -739,6 +762,9 @@ impl TrustFlow {
             .instance()
             .set(&DataKey::FeeBps, &DEFAULT_FEE_BPS);
         env.storage().instance().set(&DataKey::Treasury, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::MinJurorStake, &DEFAULT_MIN_JUROR_STAKE);
         extend_instance_ttl(&env);
     }
 
@@ -785,6 +811,41 @@ impl TrustFlow {
             return Err(TrustFlowError::Unauthorized);
         }
         env.storage().instance().set(&DataKey::Treasury, &treasury);
+        Ok(())
+    }
+
+    /// Return the current minimum stake (in the configured token's base
+    /// units) a juror must hold to be eligible for weighted random
+    /// selection — see `select_jury`, called from `raise_dispute`.
+    pub fn get_min_juror_stake(env: Env) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinJurorStake)
+            .unwrap_or(DEFAULT_MIN_JUROR_STAKE)
+    }
+
+    /// Admin-only: update the minimum juror stake required for selection
+    /// eligibility. Does not retroactively affect disputes already raised
+    /// (their panel was already drawn under the old minimum); takes effect
+    /// on the next `raise_dispute` call. Set to `0` to disable the
+    /// requirement entirely.
+    pub fn set_min_juror_stake(
+        env: Env,
+        caller: Address,
+        min_stake: i128,
+    ) -> Result<(), TrustFlowError> {
+        caller.require_auth();
+        extend_instance_ttl(&env);
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        if caller != admin {
+            return Err(TrustFlowError::Unauthorized);
+        }
+        if min_stake < 0 {
+            return Err(TrustFlowError::InvalidAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MinJurorStake, &min_stake);
         Ok(())
     }
 
@@ -4394,11 +4455,15 @@ mod tests {
         mint(&sac, &whale, 1_000_000);
         client.stake(&whale, &1_000_000);
 
+        // Minnows are staked at exactly the minimum eligible stake (100) —
+        // low enough to keep the whale's weight share overwhelming, but
+        // still clearing the selection-eligibility bar `set_min_juror_stake`
+        // introduces (anything less wouldn't be a candidate at all).
         let mut minnows: std::vec::Vec<Address> = std::vec::Vec::new();
         for _ in 0..9 {
             let m = Address::random(&env);
-            mint(&sac, &m, 1);
-            client.stake(&m, &1);
+            mint(&sac, &m, 100);
+            client.stake(&m, &100);
             minnows.push(m);
         }
 
@@ -5428,5 +5493,147 @@ mod tests {
         assert_eq!(balance(&env, &token_addr, &client.address), 500);
         let escrow = read_escrow(&env, &client.address, escrow_id);
         assert_eq!(escrow.milestones.get(0).unwrap().release_time, release_time);
+    }
+
+    // -----------------------------------------------------------------------
+    // Minimum juror stake requirement
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_get_min_juror_stake_defaults_to_100() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _token_addr, _sac) = setup(&env, DEFAULT_SLASH_BPS);
+
+        assert_eq!(client.get_min_juror_stake(), 100);
+    }
+
+    #[test]
+    fn test_select_jury_excludes_juror_below_minimum_stake() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let below_minimum = Address::random(&env);
+        let above_minimum = Address::random(&env);
+        mint(&sac, &below_minimum, 99);
+        mint(&sac, &above_minimum, 200);
+        client.stake(&below_minimum, &99);
+        client.stake(&above_minimum, &200);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        let jurors = client.get_dispute_jurors(&escrow_id);
+        assert_eq!(jurors.len(), 1);
+        assert!(jurors.contains(&above_minimum));
+        assert!(!jurors.contains(&below_minimum));
+    }
+
+    #[test]
+    fn test_select_jury_includes_juror_exactly_at_minimum_stake() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let juror = Address::random(&env);
+        mint(&sac, &juror, 100);
+        client.stake(&juror, &100); // exactly the default minimum
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        assert!(client.get_dispute_jurors(&escrow_id).contains(&juror));
+    }
+
+    #[test]
+    fn test_set_min_juror_stake_admin_only() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _token_addr, _sac) = setup(&env, DEFAULT_SLASH_BPS);
+
+        let not_admin = Address::random(&env);
+        let result = client.try_set_min_juror_stake(&not_admin, &500);
+        assert_eq!(result, Err(Ok(TrustFlowError::Unauthorized)));
+        assert_eq!(client.get_min_juror_stake(), 100); // unchanged
+    }
+
+    #[test]
+    fn test_set_min_juror_stake_rejects_negative() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _token_addr, _sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let admin: Address = env.as_contract(&client.address, || {
+            env.storage().instance().get(&DataKey::Admin).unwrap()
+        });
+
+        let result = client.try_set_min_juror_stake(&admin, &-1);
+        assert_eq!(result, Err(Ok(TrustFlowError::InvalidAmount)));
+    }
+
+    #[test]
+    fn test_set_min_juror_stake_changes_future_selection_eligibility() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let admin: Address = env.as_contract(&client.address, || {
+            env.storage().instance().get(&DataKey::Admin).unwrap()
+        });
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 1_000);
+
+        let juror = Address::random(&env);
+        mint(&sac, &juror, 50);
+        client.stake(&juror, &50); // below the default 100 minimum
+
+        let escrow_1 = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_1, &depositor, &String::from_slice(&env, "test"));
+        assert!(
+            !client.get_dispute_jurors(&escrow_1).contains(&juror),
+            "ineligible under the default 100 minimum"
+        );
+
+        // Admin lowers the minimum below this juror's stake.
+        client.set_min_juror_stake(&admin, &10);
+        let escrow_2 = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_2, &depositor, &String::from_slice(&env, "test"));
+        assert!(
+            client.get_dispute_jurors(&escrow_2).contains(&juror),
+            "eligible once the minimum is lowered below their stake"
+        );
+    }
+
+    #[test]
+    fn test_set_min_juror_stake_zero_disables_requirement() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let admin: Address = env.as_contract(&client.address, || {
+            env.storage().instance().get(&DataKey::Admin).unwrap()
+        });
+        client.set_min_juror_stake(&admin, &0);
+
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let juror = Address::random(&env);
+        mint(&sac, &juror, 1);
+        client.stake(&juror, &1);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &500);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+        assert!(client.get_dispute_jurors(&escrow_id).contains(&juror));
     }
 }

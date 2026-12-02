@@ -185,6 +185,16 @@ Added comprehensive unit tests for `init_escrow` — the escrow record it stores
 
 ---
 
+### Minimum Juror Stake for Selection Eligibility
+
+Previously, any positive stake was enough for a juror to be a candidate in `select_jury`'s weighted draw — staking even a trivial amount made someone eligible for case selection.
+
+- **`MinJurorStake`** (default `100`, i.e. "100 USDC" per the issue this implements, interpreted — like every other amount in this token-agnostic contract — as 100 base units of whatever token `initialize` configured, matching the scale this codebase's test suite already uses throughout): the minimum stake a juror must hold to be a `select_jury` candidate. Admin-configurable via `set_min_juror_stake` / readable via `get_min_juror_stake`; setting it to `0` disables the requirement entirely.
+- **Selection-only, not a staking requirement**: `stake()` itself is unaffected — a juror can still stake any positive amount and will appear in the registry, they simply won't be drawn into a panel until their stake clears the bar. A change to the minimum only affects disputes raised afterward; an already-selected panel is never retroactively altered.
+- **No new dependencies.**
+
+---
+
 ## 🛡️ Security
 
 - Overflow checks enabled in all release builds.
