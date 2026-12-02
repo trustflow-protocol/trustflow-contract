@@ -39,6 +39,14 @@ const BPS_DENOMINATOR: i128 = 10_000;
 // One ledger closes roughly every 5 seconds.
 const LEDGERS_PER_DAY: u32 = 17_280;
 
+/// Maximum ledgers-from-now a milestone's `release_time` may be set to at
+/// `init_escrow` time (~5 years, at the same ~5s-per-ledger assumption as
+/// `LEDGERS_PER_DAY` above). A caller-supplied deadline further out than
+/// this would lock the milestone's funds behind a date so distant it's
+/// effectively unreachable — a griefing/footgun risk this rejects outright
+/// rather than silently accepting.
+const MAX_MILESTONE_DURATION_LEDGERS: u32 = 5 * 365 * LEDGERS_PER_DAY;
+
 // ---------------------------------------------------------------------------
 // Commit-reveal juror voting
 // ---------------------------------------------------------------------------
@@ -281,6 +289,9 @@ pub enum TrustFlowError {
     /// `commit_vote` called by a staked juror who was not drawn into this
     /// dispute's panel by the weighted random selection in `raise_dispute`.
     NotSelectedJuror = 24,
+    /// `init_escrow` called with a milestone `release_time` more than
+    /// [`MAX_MILESTONE_DURATION_LEDGERS`] ahead of the current ledger.
+    MilestoneDeadlineTooFar = 25,
 }
 
 // ---------------------------------------------------------------------------
@@ -652,6 +663,11 @@ pub struct Milestone {
     pub label: String,
     pub amount: i128,
     pub approved: bool,
+    /// Ledger sequence before which `release_milestone_tranche` rejects
+    /// this milestone (`0` means no time-lock — always already releasable).
+    /// `init_escrow` rejects a `release_time` more than
+    /// [`MAX_MILESTONE_DURATION_LEDGERS`] ahead of the ledger it's called
+    /// on, so this can never be set more than ~5 years out.
     pub release_time: u32,
 }
 
@@ -1105,10 +1121,18 @@ impl TrustFlow {
         extend_instance_ttl(&env);
         require_not_paused(&env)?;
 
+        let max_release_time = env
+            .ledger()
+            .sequence()
+            .saturating_add(MAX_MILESTONE_DURATION_LEDGERS);
+
         let mut total_amount: i128 = 0;
         for m in milestones.iter() {
             if m.amount <= 0 {
                 return Err(TrustFlowError::InvalidAmount);
+            }
+            if m.release_time > max_release_time {
+                return Err(TrustFlowError::MilestoneDeadlineTooFar);
             }
             total_amount = total_amount
                 .checked_add(m.amount)
@@ -5254,5 +5278,155 @@ mod tests {
         let stored = escrow.milestones.get(0).unwrap();
         assert!(stored.approved);
         assert_eq!(stored.release_time, 12_345);
+    }
+
+    // -----------------------------------------------------------------------
+    // Maximum milestone duration constraint
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_init_escrow_rejects_milestone_deadline_beyond_max_duration() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let now = env.ledger().sequence();
+        let too_far = now.saturating_add(MAX_MILESTONE_DURATION_LEDGERS) + 1;
+        let milestones = Vec::from_array(
+            &env,
+            [Milestone {
+                label: String::from_slice(&env, "Too far out"),
+                amount: 500,
+                approved: false,
+                release_time: too_far,
+            }],
+        );
+        let result = client.try_init_escrow(&depositor, &beneficiary, &milestones);
+        assert_eq!(result, Err(Ok(TrustFlowError::MilestoneDeadlineTooFar)));
+
+        // Rejected — no funds may move.
+        assert_eq!(balance(&env, &token_addr, &depositor), 500);
+        assert_eq!(balance(&env, &token_addr, &client.address), 0);
+    }
+
+    #[test]
+    fn test_init_escrow_accepts_milestone_deadline_exactly_at_max_duration() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        let now = env.ledger().sequence();
+        let exactly_at_cap = now.saturating_add(MAX_MILESTONE_DURATION_LEDGERS);
+        let milestones = Vec::from_array(
+            &env,
+            [Milestone {
+                label: String::from_slice(&env, "Right at the cap"),
+                amount: 500,
+                approved: false,
+                release_time: exactly_at_cap,
+            }],
+        );
+        let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+
+        assert_eq!(balance(&env, &token_addr, &client.address), 500);
+        let escrow = read_escrow(&env, &client.address, escrow_id);
+        assert_eq!(
+            escrow.milestones.get(0).unwrap().release_time,
+            exactly_at_cap
+        );
+    }
+
+    #[test]
+    fn test_init_escrow_rejects_any_milestone_exceeding_max_duration_in_mixed_list() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 1_000);
+
+        let now = env.ledger().sequence();
+        let too_far = now.saturating_add(MAX_MILESTONE_DURATION_LEDGERS) + 1;
+        // First milestone is within bounds; the second alone must still
+        // cause the whole call to fail.
+        let milestones = Vec::from_array(
+            &env,
+            [
+                Milestone {
+                    label: String::from_slice(&env, "Fine"),
+                    amount: 400,
+                    approved: false,
+                    release_time: 0,
+                },
+                Milestone {
+                    label: String::from_slice(&env, "Too far out"),
+                    amount: 600,
+                    approved: false,
+                    release_time: too_far,
+                },
+            ],
+        );
+        let result = client.try_init_escrow(&depositor, &beneficiary, &milestones);
+        assert_eq!(result, Err(Ok(TrustFlowError::MilestoneDeadlineTooFar)));
+        assert_eq!(balance(&env, &token_addr, &depositor), 1_000);
+
+        // The rejected attempt must not have advanced the escrow counter.
+        let good_milestones = single_milestone(&env, 1_000);
+        let escrow_id = client.init_escrow(&depositor, &beneficiary, &good_milestones);
+        assert_eq!(escrow_id, 1);
+    }
+
+    #[test]
+    fn test_init_escrow_max_duration_is_relative_to_current_ledger_not_zero() {
+        // The cap is relative to *when init_escrow is called*, not hardcoded
+        // against ledger 0: a deadline greater than `0 + MAX_DURATION`
+        // (which a "relative to genesis" bug would reject) must still be
+        // accepted once the ledger has actually advanced, since it's
+        // exactly at the cap measured from *now*.
+        //
+        // The ledger is advanced by a small, safe amount here rather than
+        // the full ~5-year span the cap itself represents — jumping that
+        // far in one step would outrun the contract's own TTL bumps and
+        // archive its instance storage, hard-aborting the test harness
+        // (a limitation of jumping the test ledger directly, not a bug in
+        // this feature).
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 500);
+
+        advance_ledger(&env, 1_000);
+        let now = env.ledger().sequence();
+        let release_time = now.saturating_add(MAX_MILESTONE_DURATION_LEDGERS);
+        assert!(
+            release_time > MAX_MILESTONE_DURATION_LEDGERS,
+            "test setup must actually exercise a value a from-genesis cap would reject"
+        );
+
+        let milestones = Vec::from_array(
+            &env,
+            [Milestone {
+                label: String::from_slice(&env, "M1"),
+                amount: 500,
+                approved: false,
+                release_time,
+            }],
+        );
+        let escrow_id = client.init_escrow(&depositor, &beneficiary, &milestones);
+        assert_eq!(balance(&env, &token_addr, &client.address), 500);
+        let escrow = read_escrow(&env, &client.address, escrow_id);
+        assert_eq!(escrow.milestones.get(0).unwrap().release_time, release_time);
     }
 }

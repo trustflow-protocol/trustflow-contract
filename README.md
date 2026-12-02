@@ -174,6 +174,17 @@ Added comprehensive unit tests for `init_escrow` — the escrow record it stores
 
 ---
 
+### Maximum Milestone Duration
+
+`init_escrow` previously accepted any `u32` value for a milestone's `release_time` (the ledger sequence before which `release_milestone_tranche` time-locks it), including deadlines so far out they'd lock funds behind an effectively unreachable date.
+
+- **Cap**: `MAX_MILESTONE_DURATION_LEDGERS = 5 * 365 * LEDGERS_PER_DAY` (~5 years at the same ~5s-per-ledger assumption used elsewhere in this contract). `init_escrow` rejects any milestone whose `release_time` exceeds `env.ledger().sequence() + MAX_MILESTONE_DURATION_LEDGERS` with the new `TrustFlowError::MilestoneDeadlineTooFar`.
+- **Relative to call time, not genesis**: the cap is measured from the ledger `init_escrow` is actually called on, not a hardcoded absolute value — a deadline is valid as long as it's within 5 years of *now*, however far the chain has already progressed.
+- **`release_time: 0`** (no time-lock — always immediately releasable) is always within the cap and unaffected.
+- **No new dependencies.**
+
+---
+
 ## 🛡️ Security
 
 - Overflow checks enabled in all release builds.
