@@ -145,6 +145,15 @@ Letting every staked juror vote on every dispute doesn't scale — tallying cost
 
 ---
 
+### Voting Consensus Event
+
+`resolve_dispute`'s vote tally, majority-rule ruling (ties favour the depositor), minority-juror slashing, and final payout to the winning party were already implemented — this just closes the one real gap for indexers: there was no single event announcing a dispute's outcome. `JurorSlashed` only fires for slashed minority voters (never on a unanimous vote), and the payout itself is a `transfer` event on the *token* contract, not `trustflow`.
+
+- **Event**: `resolve_dispute` now emits `DisputeResolved { escrow_id, ruling_for_depositor, votes_for_depositor, votes_for_beneficiary, recipient, amount_paid }` once the tally, slashing, and payout all complete — the single source of truth for a dispute's final outcome.
+- **No new dependencies.**
+
+---
+
 ## 🛡️ Security
 
 - Overflow checks enabled in all release builds.

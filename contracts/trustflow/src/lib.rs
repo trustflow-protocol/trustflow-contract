@@ -406,6 +406,29 @@ pub struct JurorSlashed {
     pub slash_count: u32,
 }
 
+/// Emitted once by [`TrustFlow::resolve_dispute`] after the vote tally,
+/// majority-rule ruling, and payout all complete — the single event an
+/// indexer needs to learn the dispute's final outcome, rather than having
+/// to infer it from a possibly-absent [`JurorSlashed`] event (never emitted
+/// on a unanimous vote) plus a `transfer` event on a *different* contract
+/// (the stake/settlement token).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct DisputeResolved {
+    pub escrow_id: u64,
+    /// `true` if the ruling favoured the depositor (also true on a tie).
+    pub ruling_for_depositor: bool,
+    /// Number of revealed votes for the depositor.
+    pub votes_for_depositor: u32,
+    /// Number of revealed votes for the beneficiary.
+    pub votes_for_beneficiary: u32,
+    /// Whichever of `escrow.depositor`/`escrow.beneficiary` the ruling paid.
+    pub recipient: Address,
+    /// Amount transferred to `recipient` (the escrow's still-locked
+    /// balance at resolution time; may be 0 if fully released beforehand).
+    pub amount_paid: i128,
+}
+
 // ---------------------------------------------------------------------------
 // Storage types
 // ---------------------------------------------------------------------------
@@ -1709,13 +1732,28 @@ impl TrustFlow {
         } else {
             escrow.beneficiary.clone()
         };
-        if remaining > 0 {
+        let amount_paid = if remaining > 0 {
             token_client.transfer(&env.current_contract_address(), &recipient, &remaining);
-        }
+            remaining
+        } else {
+            0
+        };
 
         escrow.status = EscrowStatus::Settled;
         env.storage().persistent().set(&escrow_key, &escrow);
         extend_persistent_ttl(&env, &escrow_key);
+
+        env.events().publish(
+            (symbol_short!("dispute"), symbol_short!("resolved")),
+            DisputeResolved {
+                escrow_id,
+                ruling_for_depositor: ruling,
+                votes_for_depositor: for_depositor,
+                votes_for_beneficiary: for_beneficiary,
+                recipient,
+                amount_paid,
+            },
+        );
 
         Ok(ruling)
     }
@@ -4363,5 +4401,175 @@ mod tests {
         let escrow_id2 = client.create_escrow(&depositor2, &beneficiary2, &500);
         client.raise_dispute(&escrow_id2, &depositor2, &String::from_slice(&env, "test"));
         assert!(client.get_dispute_jurors(&escrow_id2).contains(&juror));
+    }
+
+    // -----------------------------------------------------------------------
+    // Voting consensus — DisputeResolved event
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_dispute_resolved_event_ruling_for_depositor() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 1_000);
+
+        let juror_a = Address::random(&env);
+        let juror_b = Address::random(&env);
+        let juror_c = Address::random(&env);
+        for j in [&juror_a, &juror_b, &juror_c] {
+            mint(&sac, j, 500);
+            client.stake(j, &500);
+        }
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &1_000);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        let salt = test_salt(&env);
+        let for_dep = hash_vote(&env, true, &salt);
+        let for_ben = hash_vote(&env, false, &salt);
+        client.commit_vote(&escrow_id, &juror_a, &for_dep);
+        client.commit_vote(&escrow_id, &juror_b, &for_dep);
+        client.commit_vote(&escrow_id, &juror_c, &for_ben);
+        advance_ledger(&env, COMMIT_WINDOW_LEDGERS);
+        client.reveal_vote(&escrow_id, &juror_a, &true, &salt);
+        client.reveal_vote(&escrow_id, &juror_b, &true, &salt);
+        client.reveal_vote(&escrow_id, &juror_c, &false, &salt);
+        advance_ledger(&env, REVEAL_WINDOW_LEDGERS);
+
+        let ruling = client.resolve_dispute(&escrow_id);
+        assert!(ruling);
+
+        let (event_contract, event_topics, event_data) = env.events().all().last().unwrap();
+        assert_eq!(event_contract, client.address);
+
+        let expected_topics: soroban_sdk::Vec<soroban_sdk::Val> =
+            (symbol_short!("dispute"), symbol_short!("resolved")).into_val(&env);
+        assert_eq!(event_topics, expected_topics);
+
+        let decoded = DisputeResolved::try_from_val(&env, &event_data).unwrap();
+        assert_eq!(decoded.escrow_id, escrow_id);
+        assert!(decoded.ruling_for_depositor);
+        assert_eq!(decoded.votes_for_depositor, 2);
+        assert_eq!(decoded.votes_for_beneficiary, 1);
+        assert_eq!(decoded.recipient, depositor);
+        assert_eq!(decoded.amount_paid, 1_000);
+    }
+
+    #[test]
+    fn test_dispute_resolved_event_ruling_for_beneficiary() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 1_000);
+
+        let juror = Address::random(&env);
+        mint(&sac, &juror, 500);
+        client.stake(&juror, &500);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &1_000);
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+
+        let salt = test_salt(&env);
+        let commitment = hash_vote(&env, false, &salt);
+        client.commit_vote(&escrow_id, &juror, &commitment);
+        advance_ledger(&env, COMMIT_WINDOW_LEDGERS);
+        client.reveal_vote(&escrow_id, &juror, &false, &salt);
+        advance_ledger(&env, REVEAL_WINDOW_LEDGERS);
+
+        let ruling = client.resolve_dispute(&escrow_id);
+        assert!(!ruling);
+
+        let (_, _, event_data) = env.events().all().last().unwrap();
+        let decoded = DisputeResolved::try_from_val(&env, &event_data).unwrap();
+        assert_eq!(decoded.escrow_id, escrow_id);
+        assert!(!decoded.ruling_for_depositor);
+        assert_eq!(decoded.votes_for_depositor, 0);
+        assert_eq!(decoded.votes_for_beneficiary, 1);
+        assert_eq!(decoded.recipient, beneficiary);
+        assert_eq!(decoded.amount_paid, 1_000);
+    }
+
+    #[test]
+    fn test_dispute_resolved_event_amount_paid_reflects_partial_release() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, DEFAULT_SLASH_BPS);
+        let (depositor, _beneficiary, escrow_id) =
+            setup_milestone_escrow(&env, &client, &sac, 1_000);
+
+        // 400 already released before the dispute is raised — only the
+        // remaining 600 should move when the dispute resolves.
+        client.release_milestone_tranche(&escrow_id, &0u32, &400, &depositor);
+
+        let juror = Address::random(&env);
+        mint(&sac, &juror, 500);
+        client.stake(&juror, &500);
+
+        client.raise_dispute(&escrow_id, &depositor, &String::from_slice(&env, "test"));
+        let salt = test_salt(&env);
+        let commitment = hash_vote(&env, true, &salt);
+        client.commit_vote(&escrow_id, &juror, &commitment);
+        advance_ledger(&env, COMMIT_WINDOW_LEDGERS);
+        client.reveal_vote(&escrow_id, &juror, &true, &salt);
+        advance_ledger(&env, REVEAL_WINDOW_LEDGERS);
+
+        client.resolve_dispute(&escrow_id);
+
+        let (_, _, event_data) = env.events().all().last().unwrap();
+        let decoded = DisputeResolved::try_from_val(&env, &event_data).unwrap();
+        assert_eq!(decoded.amount_paid, 600);
+        assert_eq!(decoded.recipient, depositor);
+    }
+
+    #[test]
+    fn test_dispute_resolved_event_on_tie() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _token_addr, sac) = setup(&env, 1_000);
+        let juror_a = Address::random(&env);
+        let juror_b = Address::random(&env);
+        mint(&sac, &juror_a, 500);
+        mint(&sac, &juror_b, 500);
+        client.stake(&juror_a, &500);
+        client.stake(&juror_b, &500);
+
+        let depositor = Address::random(&env);
+        let beneficiary = Address::random(&env);
+        mint(&sac, &depositor, 1_000);
+
+        let escrow_id = client.create_escrow(&depositor, &beneficiary, &1_000);
+        client.raise_dispute(
+            &escrow_id,
+            &depositor,
+            &String::from_slice(&env, "tie test"),
+        );
+        let salt = test_salt(&env);
+        client.commit_vote(&escrow_id, &juror_a, &hash_vote(&env, true, &salt));
+        client.commit_vote(&escrow_id, &juror_b, &hash_vote(&env, false, &salt));
+        advance_ledger(&env, COMMIT_WINDOW_LEDGERS);
+        client.reveal_vote(&escrow_id, &juror_a, &true, &salt);
+        client.reveal_vote(&escrow_id, &juror_b, &false, &salt);
+        advance_ledger(&env, REVEAL_WINDOW_LEDGERS);
+
+        client.resolve_dispute(&escrow_id);
+
+        let (_, _, event_data) = env.events().all().last().unwrap();
+        let decoded = DisputeResolved::try_from_val(&env, &event_data).unwrap();
+        assert!(
+            decoded.ruling_for_depositor,
+            "tie should rule for depositor"
+        );
+        assert_eq!(decoded.votes_for_depositor, 1);
+        assert_eq!(decoded.votes_for_beneficiary, 1);
+        assert_eq!(decoded.recipient, depositor);
     }
 }
