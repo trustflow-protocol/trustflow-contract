@@ -154,6 +154,16 @@ Letting every staked juror vote on every dispute doesn't scale — tallying cost
 
 ---
 
+### Escalating Slash Rate for Repeat-Offender Jurors
+
+Minority-voter slashing already existed, but at a single flat `slash_bps` rate no matter how many times the same juror had been slashed before — a juror who *consistently* votes against the majority paid the same percentage as one who made a single honest mistake. `resolve_dispute` now escalates the rate per offense.
+
+- **Formula**: `escalated_slash_bps(base_bps, prior_offenses) = min(base_bps * (prior_offenses + 1), 10_000)` — a juror's first-ever slash is still charged exactly the configured base rate; each subsequent one (tracked via the existing `JurorSlashCount`) escalates linearly, capped at 100% of their remaining stake.
+- **Per-juror, not global**: `prior_offenses` is read from that specific juror's own `JurorSlashCount` — one juror's history never affects another's rate.
+- **No new dependencies**: a pure `u64` arithmetic helper (`escalated_slash_bps`) plus one existing storage read reordered to happen before the slash amount is computed instead of after.
+
+---
+
 ## 🛡️ Security
 
 - Overflow checks enabled in all release builds.

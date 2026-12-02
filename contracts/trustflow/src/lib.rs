@@ -185,6 +185,21 @@ fn cumulative_fee(amount: i128, fee_bps: u32) -> Result<i128, TrustFlowError> {
         .ok_or(TrustFlowError::InvalidAmount)
 }
 
+/// Computes the escalated slash rate (in bps, capped at [`BPS_DENOMINATOR`]
+/// = 100%) for a juror with `prior_offenses` previous slashes:
+/// `base_bps * (prior_offenses + 1)`. A juror's first-ever slash
+/// (`prior_offenses == 0`) is charged exactly `base_bps`; each subsequent
+/// one escalates linearly, so consistently voting against the majority
+/// costs progressively more than a one-off mistake. Saturating
+/// arithmetic throughout — an escalated rate can only ever reach the 100%
+/// cap, never overflow past it.
+fn escalated_slash_bps(base_bps: u32, prior_offenses: u32) -> u32 {
+    let multiplier = prior_offenses.saturating_add(1);
+    (base_bps as u64)
+        .saturating_mul(multiplier as u64)
+        .min(BPS_DENOMINATOR as u64) as u32
+}
+
 /// Snapshots the current global `FeeBps`/`Treasury` defaults onto a
 /// newly-created escrow. Called once, right after the escrow record itself
 /// is persisted, from both `create_escrow` and `init_escrow`. Once written
@@ -690,7 +705,9 @@ impl TrustFlow {
     // -----------------------------------------------------------------------
 
     /// Initialise the contract. Must be called once before any other function.
-    /// `slash_bps` are deducted from a minority voter's stake on each slash.
+    /// `slash_bps` is the *base* rate deducted from a minority voter's stake
+    /// on their first slash; see [`escalated_slash_bps`] for how repeat
+    /// offenses escalate past this base rate.
     pub fn initialize(env: Env, admin: Address, token: Address, slash_bps: u32) {
         admin.require_auth();
         if slash_bps > 10_000 {
@@ -1556,8 +1573,12 @@ impl TrustFlow {
     /// Resolve a dispute by tallying juror votes.
     ///
     /// Jurors whose vote disagrees with the majority ruling are **slashed**:
-    /// `slash_bps / 10_000` of their current stake is burned from their
-    /// in-contract balance.  In the event of a tie the ruling favours the
+    /// `escalated_slash_bps(slash_bps, prior_offenses) / 10_000` of their
+    /// current stake is burned from their in-contract balance, where
+    /// `prior_offenses` is [`TrustFlow::get_slash_count`] *before* this
+    /// slash — so a juror who has consistently voted against the majority
+    /// across past disputes pays a progressively higher rate than a
+    /// first-time offender. In the event of a tie the ruling favours the
     /// depositor.
     ///
     /// Returns `true` if the ruling is for the depositor, `false` otherwise.
@@ -1632,7 +1653,22 @@ impl TrustFlow {
             if vote != ruling {
                 let stake_key = DataKey::JurorStake(voter.clone());
                 let stake: i128 = env.storage().persistent().get(&stake_key).unwrap_or(0);
-                // slash_amount = stake * slash_bps / 10_000, capped at stake.
+
+                // Escalating rate: a juror who has been slashed before pays
+                // a higher percentage this time — consistently voting
+                // against the majority costs progressively more than a
+                // one-off mistake. `prior_offenses` is read before
+                // incrementing below, so a juror's first-ever slash is
+                // still charged exactly the base `slash_bps`.
+                let slash_count_key = DataKey::JurorSlashCount(voter.clone());
+                let prior_offenses: u32 = env
+                    .storage()
+                    .persistent()
+                    .get(&slash_count_key)
+                    .unwrap_or(0);
+                let effective_slash_bps = escalated_slash_bps(slash_bps, prior_offenses);
+
+                // slash_amount = stake * effective_slash_bps / 10_000, capped at stake.
                 //
                 // Three-tier safe arithmetic:
                 //   1. Try i128 checked_mul (fast path, covers typical values).
@@ -1643,9 +1679,9 @@ impl TrustFlow {
                 //      stake/bps combination that fits in i128.
                 let slash: i128 = {
                     let stake_u128 = stake as u128;
-                    let bps_u128 = slash_bps as u128;
+                    let bps_u128 = effective_slash_bps as u128;
                     let slash_u128 = stake
-                        .checked_mul(slash_bps as i128)
+                        .checked_mul(effective_slash_bps as i128)
                         .and_then(|v| v.checked_div(10_000))
                         .map(|v| v as u128)
                         .or_else(|| {
@@ -1671,13 +1707,7 @@ impl TrustFlow {
                 env.storage().persistent().set(&stake_key, &remaining_stake);
                 extend_persistent_ttl(&env, &stake_key);
 
-                let slash_count_key = DataKey::JurorSlashCount(voter.clone());
-                let count: u32 = env
-                    .storage()
-                    .persistent()
-                    .get(&slash_count_key)
-                    .unwrap_or(0);
-                let new_count = count
+                let new_count = prior_offenses
                     .checked_add(1)
                     .ok_or(TrustFlowError::ArithmeticOverflow)?;
                 env.storage().persistent().set(&slash_count_key, &new_count);
@@ -2431,12 +2461,14 @@ mod tests {
         );
         assert_eq!(client.get_slash_count(&malicious), 3);
 
-        // Verify the compounding slash: after 3 rounds of 10% each the
-        // remaining stake approximates 10_000 * 0.9^3 = 7_290.
-        // Due to integer truncation the result is >= 7_290 and < 7_300.
-        assert!(
-            (7_290..=7_300).contains(&stake_r3),
-            "expected ~7290 after 3×10% slashes, got {stake_r3}"
+        // Verify the escalating slash rate: round 1 charges the base 10%,
+        // round 2 escalates to 20% (prior_offenses=1), round 3 to 30%
+        // (prior_offenses=2) — each an exact division, so the final
+        // balance is deterministic, not approximate:
+        //   10_000 -(10%)-> 9_000 -(20%)-> 7_200 -(30%)-> 5_040
+        assert_eq!(
+            stake_r3, 5_040,
+            "expected 5040 after escalating 10%/20%/30% slashes, got {stake_r3}"
         );
     }
 
@@ -4571,5 +4603,185 @@ mod tests {
         assert_eq!(decoded.votes_for_depositor, 1);
         assert_eq!(decoded.votes_for_beneficiary, 1);
         assert_eq!(decoded.recipient, depositor);
+    }
+
+    // -----------------------------------------------------------------------
+    // Escalating slash rate for repeat-offender jurors
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_escalated_slash_bps_formula() {
+        // First-ever offense: exactly the base rate.
+        assert_eq!(escalated_slash_bps(1_000, 0), 1_000);
+        // Second offense (1 prior): double the base rate.
+        assert_eq!(escalated_slash_bps(1_000, 1), 2_000);
+        // Fifth offense (4 prior): 5x the base rate.
+        assert_eq!(escalated_slash_bps(1_000, 4), 5_000);
+        // Caps at 100% (10_000 bps) however large prior_offenses gets.
+        assert_eq!(escalated_slash_bps(1_000, 20), 10_000);
+        assert_eq!(escalated_slash_bps(1_000, u32::MAX), 10_000);
+        // A 0% base rate always stays 0%, regardless of history.
+        assert_eq!(escalated_slash_bps(0, 10), 0);
+    }
+
+    #[test]
+    fn test_first_offense_charged_exactly_base_rate() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let slash_bps: u32 = 1_000; // 10%
+        let (client, token_addr, sac) = setup(&env, slash_bps);
+        let honest1 = Address::random(&env);
+        let honest2 = Address::random(&env);
+        let malicious = Address::random(&env);
+        mint(&sac, &honest1, 10_000);
+        mint(&sac, &honest2, 10_000);
+        mint(&sac, &malicious, 10_000);
+        client.stake(&honest1, &10_000);
+        client.stake(&honest2, &10_000);
+        client.stake(&malicious, &10_000);
+
+        dispute_round(
+            &env,
+            &client,
+            &sac,
+            &token_addr,
+            &[honest1, honest2],
+            &malicious,
+            slash_bps,
+        );
+
+        // First-ever offense: exactly 10% of 10_000 = 1_000 slashed.
+        assert_eq!(client.get_stake(&malicious), 9_000);
+        assert_eq!(client.get_slash_count(&malicious), 1);
+    }
+
+    #[test]
+    fn test_second_offense_charged_double_the_base_rate() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let slash_bps: u32 = 1_000; // 10% base
+        let (client, token_addr, sac) = setup(&env, slash_bps);
+        let honest1 = Address::random(&env);
+        let honest2 = Address::random(&env);
+        let malicious = Address::random(&env);
+        mint(&sac, &honest1, 10_000);
+        mint(&sac, &honest2, 10_000);
+        mint(&sac, &malicious, 10_000);
+        client.stake(&honest1, &10_000);
+        client.stake(&honest2, &10_000);
+        client.stake(&malicious, &10_000);
+
+        // Round 1: 10% of 10_000 -> 9_000 remaining.
+        dispute_round(
+            &env,
+            &client,
+            &sac,
+            &token_addr,
+            &[honest1.clone(), honest2.clone()],
+            &malicious,
+            slash_bps,
+        );
+        assert_eq!(client.get_stake(&malicious), 9_000);
+
+        // Round 2 (1 prior offense): escalates to 20% of 9_000 = 1_800.
+        dispute_round(
+            &env,
+            &client,
+            &sac,
+            &token_addr,
+            &[honest1, honest2],
+            &malicious,
+            slash_bps,
+        );
+        assert_eq!(client.get_stake(&malicious), 7_200);
+        assert_eq!(client.get_slash_count(&malicious), 2);
+    }
+
+    #[test]
+    fn test_escalation_eventually_caps_at_full_remaining_stake() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let slash_bps: u32 = 2_000; // 20% base — hits the 100% cap by round 5
+        let (client, token_addr, sac) = setup(&env, slash_bps);
+        let honest1 = Address::random(&env);
+        let honest2 = Address::random(&env);
+        let malicious = Address::random(&env);
+        mint(&sac, &honest1, 10_000);
+        mint(&sac, &honest2, 10_000);
+        mint(&sac, &malicious, 10_000);
+        client.stake(&honest1, &10_000);
+        client.stake(&honest2, &10_000);
+        client.stake(&malicious, &10_000);
+
+        // Rounds 1-4 escalate 20% / 40% / 60% / 80%; round 5 would compute
+        // 100% (5 x 20%) and must floor exactly to the remaining stake, not
+        // go negative or panic on overflow.
+        for _ in 0..5 {
+            dispute_round(
+                &env,
+                &client,
+                &sac,
+                &token_addr,
+                &[honest1.clone(), honest2.clone()],
+                &malicious,
+                slash_bps,
+            );
+        }
+
+        assert_eq!(client.get_stake(&malicious), 0);
+        assert_eq!(client.get_slash_count(&malicious), 5);
+    }
+
+    #[test]
+    fn test_escalation_tracked_per_juror_not_globally() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let slash_bps: u32 = 1_000; // 10%
+        let (client, token_addr, sac) = setup(&env, slash_bps);
+        let honest1 = Address::random(&env);
+        let honest2 = Address::random(&env);
+        let repeat_offender = Address::random(&env);
+        let first_timer = Address::random(&env);
+        mint(&sac, &honest1, 10_000);
+        mint(&sac, &honest2, 10_000);
+        mint(&sac, &repeat_offender, 10_000);
+        mint(&sac, &first_timer, 10_000);
+        client.stake(&honest1, &10_000);
+        client.stake(&honest2, &10_000);
+        client.stake(&repeat_offender, &10_000);
+        client.stake(&first_timer, &10_000);
+
+        // Rack up two prior offenses for `repeat_offender` only.
+        for _ in 0..2 {
+            dispute_round(
+                &env,
+                &client,
+                &sac,
+                &token_addr,
+                &[honest1.clone(), honest2.clone()],
+                &repeat_offender,
+                slash_bps,
+            );
+        }
+        assert_eq!(client.get_slash_count(&repeat_offender), 2);
+        assert_eq!(client.get_slash_count(&first_timer), 0);
+
+        // `first_timer`'s first-ever offense must still be charged exactly
+        // the base 10%, unaffected by another juror's escalated history.
+        dispute_round(
+            &env,
+            &client,
+            &sac,
+            &token_addr,
+            &[honest1, honest2],
+            &first_timer,
+            slash_bps,
+        );
+        assert_eq!(client.get_stake(&first_timer), 9_000);
+        assert_eq!(client.get_slash_count(&first_timer), 1);
     }
 }
